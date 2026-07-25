@@ -61,46 +61,30 @@ can press `Shift-Tab` from Terminal input to reveal **Enable screen reader
 mode**, then press `Enter`; the preference is local and adds xterm's navigable
 row list and live output region without slowing every terminal session.
 
-## Architecture and stack
+## Architecture
 
 ```mermaid
 flowchart TB
-    subgraph SHELL["macOS product shell · Zig 0.16 + Native SDK 0.5.3"]
-        direction LR
-        NATIVE["Native canvas<br/>Metal · tabs · approvals"]
-        TERMINAL["Terminal WebView<br/>TypeScript · xterm.js 6 · WebGL"]
-        WORKBENCH["Artifact Workbench WebView<br/>React 19 · CodeMirror 6 · esbuild-wasm"]
-        NATIVE ~~~ TERMINAL ~~~ WORKBENCH
-    end
+    USER(["User"]) --> DESKTOP["Hyper Term Desktop<br/>Zig · Native SDK · Metal"]
 
-    subgraph RUST["Rust 1.95 · authoritative control plane"]
-        direction LR
-        DAEMON["hyper-term-daemon<br/>Tokio · Axum · WebSocket"]
-        CORE["hyper-term-core<br/>portable-pty · sessions · journal · permissions"]
-        DRIVERS["hyper-term-drivers<br/>ACP · MCP · Deno LSP / GenUI"]
-        SANDBOX["hyper-term-sandbox<br/>Seatbelt · Bubblewrap / Lima"]
-        DAEMON --> CORE
-        CORE --> DRIVERS
-        CORE --> SANDBOX
-    end
+    DESKTOP --> TERMINAL["Terminal<br/>TypeScript · xterm.js · WebGL"]
+    DESKTOP --> AGENT["Agent Workbench<br/>React · CodeMirror · esbuild-wasm"]
 
-    subgraph RUNTIMES["Supervised local runtimes"]
-        direction LR
-        PTY["Login shell / PTY<br/>zsh and child processes"]
-        AGENTS["Coding agents<br/>Codex · Claude · Copilot"]
-        DENO["Deno 2.9.3 sidecars<br/>TypeScript · LSP · GenUI compile"]
-        MCP["MCP servers<br/>stdio · Streamable HTTP"]
-        PTY ~~~ AGENTS ~~~ DENO ~~~ MCP
-    end
+    TERMINAL --> GATEWAY["Local Rust Gateway<br/>Tokio · Axum · WebSocket"]
+    AGENT --> GATEWAY
 
-    SHELL -->|"typed intents · ordered PTY and state projections"| RUST
-    RUST -->|"supervised processes · capability-scoped IPC"| RUNTIMES
+    GATEWAY --> CORE["Rust Core<br/>PTY · sessions · journal · permission broker"]
+
+    CORE --> PTY["Login shell / PTY<br/>zsh and child processes"]
+    CORE --> DRIVERS["Drivers and sandbox<br/>ACP · MCP · Deno · OS isolation"]
+
+    DRIVERS --> PROVIDERS["Agent providers<br/>Codex · Claude · Copilot"]
+    DRIVERS --> TOOLS["Tool runtimes<br/>Deno LSP · GenUI · MCP servers"]
 ```
 
-The presentation stack can submit intents and render Rust-owned state, but it
-cannot spawn commands or read files directly. Only the Rust permission broker
-can execute an approved operation; terminal, provider, MCP, and generated UI
-output remain untrusted data.
+The arrows show the control path. The UI renders state and submits intents;
+Rust owns processes, permissions, and durable state. Results return through the
+same boundaries, and WebViews never execute commands or read files directly.
 
 ## Get started
 
