@@ -45,6 +45,17 @@ pub const terminal_view_label = "hyper-term-terminal-view";
 pub const terminal_view_anchor = "Terminal viewport";
 pub const terminal_active_layer: i32 = 20;
 pub const terminal_hidden_layer: i32 = -1;
+
+/// Canvas-owned anchored surfaces cannot cross a sibling WebView on macOS.
+/// Lower the Terminal only while its provider picker is mounted so the menu
+/// remains visible and clickable, then restore the live WebView without a
+/// resize or navigation cycle when the picker closes.
+pub fn terminalLayerForModel(model: *const Model) i32 {
+    return if (model.isTerminal() and !model.agent_provider_picker_open)
+        terminal_active_layer
+    else
+        terminal_hidden_layer;
+}
 pub const genui_view_label = "hyper-term-genui-view";
 pub const genui_view_anchor = "Agent artifact editor viewport";
 pub const terminal_gateway_origin = "http://127.0.0.1:47437";
@@ -1743,7 +1754,7 @@ pub const DeferredWebViewApp = struct {
     fn mountTerminal(self: *DeferredWebViewApp, runtime: *native_sdk.Runtime) !void {
         if (self.model.terminal_webview_mounted) return;
         const url = if (self.model.terminalReady()) self.model.terminalUrl() else "zero://inline";
-        const layer = if (self.model.isTerminal()) terminal_active_layer else terminal_hidden_layer;
+        const layer = terminalLayerForModel(self.model);
         _ = try runtime.createView(.{
             .window_id = self.primary_window_id,
             .label = terminal_view_label,
@@ -1763,7 +1774,7 @@ pub const DeferredWebViewApp = struct {
     /// resize or navigation cycle.
     fn projectTerminalLayer(self: *DeferredWebViewApp, runtime: *native_sdk.Runtime) void {
         if (!self.model.terminal_webview_mounted) return;
-        const next = if (self.model.isTerminal()) terminal_active_layer else terminal_hidden_layer;
+        const next = terminalLayerForModel(self.model);
         if (self.terminal_layer != null and self.terminal_layer.? == next) return;
         _ = runtime.updateView(self.primary_window_id, terminal_view_label, .{
             .layer = next,

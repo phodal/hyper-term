@@ -92,6 +92,7 @@ export const editorTheme = EditorView.theme({
   },
   ".cm-scroller": {
     fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+    fontSize: "13px",
   },
   ".cm-tooltip": {
     border: "1px solid var(--workbench-border-strong)",

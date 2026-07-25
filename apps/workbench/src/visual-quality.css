@@ -9,7 +9,7 @@
   background: color-mix(in srgb, var(--panel-raised) 94%, transparent);
   box-shadow: 0 12px 34px var(--workbench-shadow);
   color: var(--muted);
-  font: 9px ui-monospace, SFMono-Regular, Menlo, monospace;
+  font: 11px ui-monospace, SFMono-Regular, Menlo, monospace;
   backdrop-filter: blur(12px);
 }
 .visual-quality-gate > header {
@@ -21,7 +21,27 @@
 }
 .visual-quality-gate > header strong {
   color: var(--workbench-text);
-  font-size: 10px;
+  font-size: 12px;
+}
+
+[data-surface="artifact"] .visual-quality-gate {
+  position: static;
+  right: auto;
+  bottom: auto;
+  z-index: auto;
+  box-sizing: border-box;
+  width: 100%;
+  grid-row: 2;
+  border-right: 0;
+  border-bottom: 0;
+  border-left: 0;
+  border-radius: 0;
+  box-shadow: none;
+  backdrop-filter: none;
+}
+
+[data-surface="artifact"] .visual-quality-findings {
+  max-height: 140px;
 }
 .visual-quality-gate > header > span:nth-of-type(2) {
   overflow: hidden;

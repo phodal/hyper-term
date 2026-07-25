@@ -107,13 +107,22 @@
     <!-- Zig replaces this slot with the virtualized Agent timeline. Its
          builder vocabulary is contract-checked in agent_block_contract.native. -->
     <if test="{hasAgentEmptyState}">
-      <column gap="7" padding="16" background="surface_subtle" label="Agent workspace guide">
-        <text><span weight="medium">Ask the Agent, then review every effect</span></text>
-        <text foreground="text_muted">Commands and file changes stay behind Rust approval. Generated Artifacts open beside this conversation in the Workbench for Code, Diff, Preview, and runtime traces.</text>
-        <row gap="6" cross="center">
-          <badge variant="secondary">Conversation</badge>
-          <text foreground="text_muted">→ proposal → approval → Artifact Workbench</text>
-        </row>
+      <column grow="1" padding="24" main="center" cross="center" label="Agent workspace guide">
+        <card width="520" padding="18" background="surface_subtle">
+          <column gap="10">
+            <text size="heading"><span weight="medium">Ask the Agent, then review every effect</span></text>
+            <text wrap="true" foreground="text_muted">Commands and file changes stay behind Rust approval. Generated Artifacts open beside this conversation in the Workbench for Code, Diff, Preview, and runtime traces.</text>
+            <column gap="5">
+              <text foreground="text_muted"><span mono="true">Try: Review the current app for experience and performance issues</span></text>
+              <text foreground="text_muted"><span mono="true">Try: Explain this repository and identify the riskiest module</span></text>
+              <text foreground="text_muted"><span mono="true">Try: Implement a small change and show the diff before applying it</span></text>
+            </column>
+            <row gap="6" cross="center">
+              <badge variant="secondary">Conversation</badge>
+              <text foreground="text_muted">proposal → approval → Artifact Workbench</text>
+            </row>
+          </column>
+        </card>
       </column>
       <separator />
     </if>

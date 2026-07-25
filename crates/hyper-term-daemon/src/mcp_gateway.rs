@@ -521,6 +521,7 @@ pub(crate) struct BrokeredMcpExecutor {
     deno_lsp: Option<DenoLspExecutor>,
     deno_genui_config: Option<DenoGenUiMcpExecutorConfig>,
     deno_genui: Option<DenoGenUiExecutor>,
+    next_genui_source_revision: u64,
 }
 
 impl BrokeredMcpExecutor {
@@ -560,6 +561,7 @@ impl BrokeredMcpExecutor {
             deno_lsp: None,
             deno_genui_config: config.deno_genui,
             deno_genui: None,
+            next_genui_source_revision: 1,
         })
     }
 
@@ -580,6 +582,14 @@ impl BrokeredMcpExecutor {
             is_error: execution.result.is_error,
             outcome: execution.outcome,
         }
+    }
+
+    fn reserve_genui_source_revision(&mut self) -> Result<u64, &'static str> {
+        let source_revision = self.next_genui_source_revision;
+        self.next_genui_source_revision = source_revision
+            .checked_add(1)
+            .ok_or("GenUI source revision exhausted")?;
+        Ok(source_revision)
     }
 
     fn execute_lsp(&mut self, arguments: &Value) -> ToolExecution {
@@ -620,17 +630,30 @@ impl BrokeredMcpExecutor {
                 }
             }
         }
+        let source_revision = match self.reserve_genui_source_revision() {
+            Ok(source_revision) => source_revision,
+            Err(message) => {
+                release_one_shot(&mut self.deno_genui);
+                return ToolExecution::failed(message);
+            }
+        };
         let (result, state) = {
             let executor = self.deno_genui.as_mut().expect("executor was initialized");
-            let result = executor.compile(arguments);
+            let result = executor.compile(arguments, source_revision);
             let state = executor.compiler.state().unwrap_or(DriverState::Failed);
             (result, state)
         };
-        if state.is_terminal() {
-            self.deno_genui = None;
-        }
+        // GenUI compilation is intentionally one-shot. esbuild-wasm keeps a
+        // large V8 heap resident after a compile; dropping the supervised
+        // process here releases it while the MCP session and revision counter
+        // remain available for a later request.
+        release_one_shot(&mut self.deno_genui);
         ToolExecution::from_driver_result(result, state, "GenUI compile")
     }
+}
+
+fn release_one_shot<T>(slot: &mut Option<T>) {
+    slot.take();
 }
 
 struct DenoLspExecutor {
@@ -641,7 +664,6 @@ struct DenoLspExecutor {
 
 struct DenoGenUiExecutor {
     compiler: DenoGenUiCompiler,
-    next_source_revision: u64,
 }
 
 impl DenoGenUiExecutor {
@@ -662,22 +684,18 @@ impl DenoGenUiExecutor {
             Duration::from_secs(10),
         )
         .map_err(|error| error.to_string())?;
-        Ok(Self {
-            compiler,
-            next_source_revision: 1,
-        })
+        Ok(Self { compiler })
     }
 
-    fn compile(&mut self, arguments: &Value) -> Result<McpToolResult, String> {
+    fn compile(
+        &mut self,
+        arguments: &Value,
+        source_revision: u64,
+    ) -> Result<McpToolResult, String> {
         let source = arguments["source"]
             .as_str()
             .ok_or_else(|| "source is missing".to_owned())?;
         let entrypoint = normalize_genui_entry(arguments.get("entry").and_then(Value::as_str))?;
-        let source_revision = self.next_source_revision;
-        self.next_source_revision = self
-            .next_source_revision
-            .checked_add(1)
-            .ok_or_else(|| "GenUI source revision exhausted".to_owned())?;
         let source_files = BTreeMap::from([(entrypoint.clone(), source.to_owned())]);
         let candidate = self
             .compiler
@@ -1129,5 +1147,18 @@ mod tests {
             "Deno LSP query",
         );
         assert_eq!(failed.outcome, OperationOutcome::Failed);
+    }
+
+    #[test]
+    fn one_shot_genui_compiles_release_the_runtime_and_keep_revision_state() {
+        let mut executor = BrokeredMcpExecutor::new(BrokeredMcpRuntimeConfig::default()).unwrap();
+        assert_eq!(executor.reserve_genui_source_revision().unwrap(), 1);
+        assert_eq!(executor.reserve_genui_source_revision().unwrap(), 2);
+        assert_eq!(executor.next_genui_source_revision, 3);
+        assert!(executor.deno_genui.is_none());
+
+        let mut held = Some("compiler");
+        release_one_shot(&mut held);
+        assert!(held.is_none());
     }
 }

@@ -121,20 +121,21 @@ agent-browser --session "$verify_session" \
   screenshot "$verify_artifact_dir/artifact-workbench-split.png" >/dev/null
 
 # The Native editor receives roughly two thirds of the default desktop window.
-# Prove that real pane width still preserves the TSX + Preview work surface.
+# At that width the source and Preview stack so neither is squeezed into a
+# minimum-width column, and the quality report docks below both surfaces.
 agent-browser --session "$verify_session" set viewport 680 900 >/dev/null
-verify_native_split=$(agent-browser --session "$verify_session" eval \
-  'new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>{const editor=document.querySelector(".studio-editor")?.getBoundingClientRect();const preview=document.querySelector(".preview-frame")?.getBoundingClientRect();const header=document.querySelector(".preview-header");if(!editor||!preview||!header){resolve("MISSING");return;}const overlap=Math.min(editor.bottom,preview.bottom)-Math.max(editor.top,preview.top);const noOverflow=document.documentElement.scrollWidth<=innerWidth+1&&header.scrollWidth<=header.clientWidth+1;resolve(editor.right<=preview.left+2&&editor.width>=300&&preview.width>=300&&overlap>=400&&noOverflow?"OK":JSON.stringify({editor:{x:editor.x,y:editor.y,width:editor.width,height:editor.height},preview:{x:preview.x,y:preview.y,width:preview.width,height:preview.height},overlap,noOverflow,documentWidth:document.documentElement.scrollWidth,headerWidth:[header.clientWidth,header.scrollWidth]}));})))')
-grep -q '"OK"' <<<"$verify_native_split"
+verify_native_stack=$(agent-browser --session "$verify_session" eval \
+  'new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>{const editor=document.querySelector(".studio-editor")?.getBoundingClientRect();const preview=document.querySelector(".preview-frame")?.getBoundingClientRect();const gate=document.querySelector(".visual-quality-gate")?.getBoundingClientRect();const header=document.querySelector(".preview-header");if(!editor||!preview||!gate||!header){resolve("MISSING");return;}const noOverflow=document.documentElement.scrollWidth<=innerWidth+1&&header.scrollWidth<=header.clientWidth+1;const stacked=editor.bottom<=preview.top+1&&editor.width>=640&&preview.width>=640;const docked=preview.bottom<=gate.top+1&&gate.width>=640;resolve(stacked&&docked&&noOverflow?"OK":JSON.stringify({editor:{x:editor.x,y:editor.y,width:editor.width,height:editor.height},preview:{x:preview.x,y:preview.y,width:preview.width,height:preview.height},gate:{x:gate.x,y:gate.y,width:gate.width,height:gate.height},stacked,docked,noOverflow,documentWidth:document.documentElement.scrollWidth,headerWidth:[header.clientWidth,header.scrollWidth]}));})))')
+grep -q '"OK"' <<<"$verify_native_stack"
 agent-browser --session "$verify_session" \
-  screenshot "$verify_artifact_dir/artifact-workbench-native-split.png" >/dev/null
+  screenshot "$verify_artifact_dir/artifact-workbench-native-stack.png" >/dev/null
 agent-browser --session "$verify_session" set media light >/dev/null
 agent-browser --session "$verify_session" wait 100 >/dev/null
-verify_native_light_split=$(agent-browser --session "$verify_session" eval \
-  '(()=>{const root=document.documentElement;const editor=document.querySelector(".studio-editor")?.getBoundingClientRect();const preview=document.querySelector(".preview-frame")?.getBoundingClientRect();const style=getComputedStyle(root);return root.dataset.theme==="light"&&style.getPropertyValue("--workbench-background").trim()==="#f7f9f1"&&editor&&preview&&editor.right<=preview.left+2&&document.documentElement.scrollWidth<=innerWidth+1?"OK":"FAIL"})()')
-grep -q '"OK"' <<<"$verify_native_light_split"
+verify_native_light_stack=$(agent-browser --session "$verify_session" eval \
+  '(()=>{const root=document.documentElement;const editor=document.querySelector(".studio-editor")?.getBoundingClientRect();const preview=document.querySelector(".preview-frame")?.getBoundingClientRect();const gate=document.querySelector(".visual-quality-gate")?.getBoundingClientRect();const style=getComputedStyle(root);return root.dataset.theme==="light"&&style.getPropertyValue("--workbench-background").trim()==="#f7f9f1"&&editor&&preview&&gate&&editor.bottom<=preview.top+1&&preview.bottom<=gate.top+1&&document.documentElement.scrollWidth<=innerWidth+1?"OK":"FAIL"})()')
+grep -q '"OK"' <<<"$verify_native_light_stack"
 agent-browser --session "$verify_session" \
-  screenshot "$verify_artifact_dir/artifact-workbench-native-split-light.png" >/dev/null
+  screenshot "$verify_artifact_dir/artifact-workbench-native-stack-light.png" >/dev/null
 agent-browser --session "$verify_session" set media dark >/dev/null
 agent-browser --session "$verify_session" wait 100 >/dev/null
 agent-browser --session "$verify_session" set viewport 1400 1000 >/dev/null
@@ -280,8 +281,8 @@ echo "Artifact Workbench keyboard tabs screenshot: $verify_artifact_dir/artifact
 echo "Artifact Workbench visual quality screenshot: $verify_artifact_dir/artifact-workbench-visual-quality.png"
 echo "Artifact Workbench desktop split screenshot: $verify_artifact_dir/artifact-workbench-split.png"
 echo "Artifact Workbench live TSX edit screenshot: $verify_artifact_dir/artifact-workbench-live-edit.png"
-echo "Artifact Workbench Native-size split screenshot: $verify_artifact_dir/artifact-workbench-native-split.png"
-echo "Artifact Workbench Native-size light split screenshot: $verify_artifact_dir/artifact-workbench-native-split-light.png"
+echo "Artifact Workbench Native-size stack screenshot: $verify_artifact_dir/artifact-workbench-native-stack.png"
+echo "Artifact Workbench Native-size light stack screenshot: $verify_artifact_dir/artifact-workbench-native-stack-light.png"
 echo "Artifact Workbench narrow stack screenshot: $verify_artifact_dir/artifact-workbench-narrow.png"
 echo "Artifact Workbench hostile preview denied native, cross-origin, popup, clipboard, network, and oversized status injection"
 echo "Artifact Workbench hostile screenshot: $verify_artifact_dir/artifact-workbench-hostile-denied.png"

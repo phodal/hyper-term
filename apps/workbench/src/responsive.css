@@ -94,7 +94,7 @@
   }
 }
 
-@media (max-width: 640px) {
+@media (max-width: 760px) {
   [data-surface="artifact"] .studio {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto 30px 34px minmax(210px, .95fr) auto auto minmax(

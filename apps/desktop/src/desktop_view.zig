@@ -97,6 +97,26 @@ pub fn DesktopView(
         }
 
         fn agentTimeline(ui: *Ui, model: *const Model) Ui.Node {
+            // The compiled shell owns the centered ready-state guide. Avoid
+            // mounting an empty growing virtual list beneath it, which used to
+            // push the useful content to the top half of a blank reading rail.
+            if (model.hasAgentEmptyState() and
+                model.activeAgentApproval() == null and
+                model.agent_tier2_result_count == 0 and
+                !model.agent_plan_visible and
+                !model.agent_goal_visible and
+                !model.agentRemoteMcpPanelOpen())
+            {
+                const empty_timeline = ui.column(.{
+                    .height = 0,
+                    .semantics = .{ .label = "Agent blocks" },
+                }, .{});
+                if (model.hasAgentEditor()) return empty_timeline;
+                return ui.column(.{
+                    .height = 0,
+                    .semantics = .{ .label = "Agent reading rail" },
+                }, .{empty_timeline});
+            }
             const options = agentTimelineOptions(model);
             if (options.item_count == 0 and agentSearchFiltering(model)) {
                 return ui.column(.{

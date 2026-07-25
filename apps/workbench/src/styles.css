@@ -846,6 +846,7 @@ textarea:focus-visible {
 .artifact-editor-layer {
   display: grid;
   position: relative;
+  grid-template-rows: minmax(0, 1fr) auto;
 }
 .artifact-editor-layer[data-obscured="true"] {
   visibility: hidden;
@@ -853,6 +854,7 @@ textarea:focus-visible {
 }
 .artifact-editor-layer > .studio {
   min-height: 0;
+  grid-row: 1;
 }
 .artifact-surface-header,
 .artifact-surface-footer {
@@ -863,7 +865,7 @@ textarea:focus-visible {
   border-bottom: 1px solid var(--workbench-border);
   background: var(--workbench-surface-subtle);
   color: var(--workbench-text-quiet);
-  font: 8px ui-monospace, SFMono-Regular, Menlo, monospace;
+  font: 11px ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 .artifact-surface-header > div {
   min-width: 0;
@@ -874,7 +876,7 @@ textarea:focus-visible {
   margin-top: 3px;
   overflow: hidden;
   color: var(--workbench-text);
-  font-size: 10px;
+  font-size: 12px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -1052,7 +1054,7 @@ textarea:focus-visible {
   border: 1px solid var(--workbench-warning-border);
   border-radius: 999px;
   color: var(--workbench-warning);
-  font: 8px ui-monospace, SFMono-Regular, Menlo, monospace;
+  font: 11px ui-monospace, SFMono-Regular, Menlo, monospace;
   white-space: nowrap;
 }
 .workspace-review-status[data-state="reviewing"] {
@@ -1484,7 +1486,7 @@ textarea:focus-visible {
   background: transparent;
   color: var(--workbench-text-muted);
   cursor: pointer;
-  font: 8px ui-monospace, SFMono-Regular, Menlo, monospace;
+  font: 11px ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 .artifact-file-tabs button:hover {
   background: var(--workbench-surface-subtle);
@@ -1502,7 +1504,7 @@ textarea:focus-visible {
 }
 .artifact-file-tabs small {
   color: var(--workbench-success);
-  font-size: 6px;
+  font-size: 9px;
   letter-spacing: .05em;
   text-transform: uppercase;
 }
@@ -1520,7 +1522,7 @@ textarea:focus-visible {
   align-items: center;
   gap: 6px;
   color: var(--workbench-text-muted);
-  font: 8px ui-monospace, monospace;
+  font: 11px ui-monospace, monospace;
 }
 .compiler-status > span {
   width: 6px;
@@ -1540,7 +1542,7 @@ textarea:focus-visible {
   max-width: 126px;
   overflow: hidden;
   color: var(--workbench-text-quiet);
-  font: 8px ui-monospace, SFMono-Regular, Menlo, monospace;
+  font: 11px ui-monospace, SFMono-Regular, Menlo, monospace;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -1555,14 +1557,14 @@ textarea:focus-visible {
   color: var(--red);
 }
 .publish-draft {
-  height: 27px;
+  height: 32px;
   padding: 0 9px;
   border: 1px solid var(--workbench-success-border);
   border-radius: 6px;
   background: var(--acid);
   color: var(--workbench-accent-text);
   cursor: pointer;
-  font: 750 8px ui-monospace, SFMono-Regular, Menlo, monospace;
+  font: 750 11px ui-monospace, SFMono-Regular, Menlo, monospace;
   white-space: nowrap;
 }
 .publish-draft:hover:not(:disabled) {
@@ -1606,7 +1608,7 @@ textarea:focus-visible {
   padding: 0 9px;
   border-bottom: 1px solid transparent;
   color: var(--workbench-text-quiet);
-  font-size: 9px;
+  font-size: 11px;
 }
 .studio-tabs button:hover {
   color: var(--workbench-text);
@@ -1623,7 +1625,7 @@ textarea:focus-visible {
   align-items: center;
   gap: 5px;
   color: var(--workbench-text-muted);
-  font: 8px ui-monospace, SFMono-Regular, Menlo, monospace;
+  font: 11px ui-monospace, SFMono-Regular, Menlo, monospace;
   white-space: nowrap;
 }
 .language-status::before {
@@ -1678,7 +1680,7 @@ textarea:focus-visible {
   border-bottom: 1px solid var(--workbench-destructive-border);
   background: var(--workbench-destructive-surface);
   color: var(--workbench-destructive);
-  font: 9px/1.5 ui-monospace, monospace;
+  font: 12px/1.5 ui-monospace, monospace;
   white-space: pre-wrap;
 }
 .runtime-error {
@@ -1711,7 +1713,7 @@ textarea:focus-visible {
   margin-top: 4px;
   overflow: hidden;
   color: var(--workbench-text);
-  font: 8px ui-monospace, monospace;
+  font: 11px ui-monospace, monospace;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -1725,7 +1727,7 @@ textarea:focus-visible {
   border: 1px solid var(--workbench-border);
   border-radius: 5px;
   color: var(--workbench-text-quiet);
-  font-size: 7px;
+  font-size: 10px;
   text-transform: uppercase;
 }
 .preview-badges button {

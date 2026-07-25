@@ -611,6 +611,17 @@ PY
   native automate assert --timeout-ms 30000 \
     'The Agentic UI was compiled by the brokered Deno runtime\.' \
     'role=button name="Open Agent Artifact Workbench".*enabled=true'
+  smoke_genui_process_pattern="$smoke_deno run .*${smoke_repo_root}/dist/runtime/genui-compiler.js"
+  for _ in {1..40}; do
+    if ! pgrep -f -- "$smoke_genui_process_pattern" >/dev/null; then
+      break
+    fi
+    sleep 0.05
+  done
+  if pgrep -f -- "$smoke_genui_process_pattern" >/dev/null; then
+    echo "one-shot brokered GenUI compiler remained resident after compilation" >&2
+    exit 1
+  fi
   smoke_open_editor_id=$(smoke_widget_id 'role=button name="Open Agent Artifact Workbench".*enabled=true')
   native automate widget-click hyper-term-canvas "$smoke_open_editor_id"
   native automate assert --timeout-ms 30000 \

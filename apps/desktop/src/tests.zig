@@ -228,6 +228,18 @@ test "desktop focus lease follows Terminal tabs and returns to Native Agent canv
     try testing.expect(views[1].focused);
     try testing.expectEqual(main.terminal_active_layer, views[1].layer);
 
+    main.update(&app_state.model, .toggle_agent_provider_picker, &app_state.effects);
+    try app.event(&harness.runtime, .{ .lifecycle = .frame });
+    views = harness.runtime.listViews(1, &views_buffer);
+    try testing.expect(app_state.model.agent_provider_picker_open);
+    try testing.expectEqual(main.terminal_hidden_layer, views[1].layer);
+
+    main.update(&app_state.model, .dismiss_agent_provider_picker, &app_state.effects);
+    try app.event(&harness.runtime, .{ .lifecycle = .frame });
+    views = harness.runtime.listViews(1, &views_buffer);
+    try testing.expect(!app_state.model.agent_provider_picker_open);
+    try testing.expectEqual(main.terminal_active_layer, views[1].layer);
+
     main.update(&app_state.model, .choose_terminal, &app_state.effects);
     const second_terminal_id = app_state.model.active_session_id;
     try app.event(&harness.runtime, .{ .lifecycle = .frame });
