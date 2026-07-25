@@ -146,6 +146,7 @@ jobs:
           deno task build:workbench
           deno task build:runtime
           deno task assemble:web
+          deno task sbom
           deno_path="$(command -v deno)"
           deno_sha256="$(shasum -a 256 "$deno_path" | awk '{print $1}')"
           HYPER_TERM_ACP_RUNTIME_ROOT="$GITHUB_WORKSPACE/dist/runtime/acp" \
@@ -296,6 +297,14 @@ jobs:
           include-hidden-files: true
           retention-days: 7
 
+      - name: Upload dependency SBOM
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hyper-term-sbom
+          path: dist/sbom/hyper-term.cdx.json
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Create Web Renderer Kit release archive
         shell: bash
         run: |
@@ -397,6 +406,12 @@ jobs:
           name: genui-runtime
           path: dist/runtime
 
+      - name: Download dependency SBOM
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: hyper-term-sbom
+          path: dist/sbom
+
       - name: Reverify downloaded ACP runtime inventory
         run: |
           deno run \
@@ -444,7 +459,8 @@ jobs:
             dist/terminal \
             dist/workbench \
             "$(command -v deno)" \
-            dist/runtime
+            dist/runtime \
+            dist/sbom/hyper-term.cdx.json
           "$RUNNER_TEMP/Hyper Term.app/Contents/MacOS/hyper-term" --help \
             | grep -F "Hyper Term desktop host"
           "$RUNNER_TEMP/Hyper Term.app/Contents/MacOS/hyper-term" --help \
@@ -460,6 +476,7 @@ jobs:
           test -f "$RUNNER_TEMP/Hyper Term.app/Contents/Resources/runtime/acp/manifest.json"
           test -f "$RUNNER_TEMP/Hyper Term.app/Contents/Resources/runtime/acp/node_modules/@agentclientprotocol/codex-acp/dist/index.js"
           test -f "$RUNNER_TEMP/Hyper Term.app/Contents/Resources/runtime/acp/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js"
+          test -f "$RUNNER_TEMP/Hyper Term.app/Contents/Resources/SBOM.cdx.json"
 
       - name: Select release signing mode
         shell: bash
@@ -704,12 +721,18 @@ jobs:
           name: hyper-term-web-renderers
           path: release-assets
 
+      - name: Download dependency SBOM
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: hyper-term-sbom
+          path: release-assets
+
       - name: Generate checksums
         shell: bash
         run: |
           set -euo pipefail
           cd release-assets
-          sha256sum -- *.zip > SHA256SUMS
+          sha256sum -- *.zip *.json > SHA256SUMS
 
       - name: Create or update GitHub Release
         shell: bash
@@ -717,7 +740,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          assets=(release-assets/*.zip release-assets/SHA256SUMS)
+          assets=(release-assets/*.zip release-assets/*.json release-assets/SHA256SUMS)
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload \
               "$RELEASE_TAG" \

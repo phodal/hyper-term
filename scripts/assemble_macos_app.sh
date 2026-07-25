@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -ne 7 ]]; then
-  echo "usage: $0 <Hyper Term.app> <desktop-supervisor> <mcp-connector> <terminal-assets> <workbench-assets> <deno-runtime> <genui-runtime-assets>" >&2
+if [[ $# -ne 8 ]]; then
+  echo "usage: $0 <Hyper Term.app> <desktop-supervisor> <mcp-connector> <terminal-assets> <workbench-assets> <deno-runtime> <genui-runtime-assets> <dependency-sbom>" >&2
   exit 2
 fi
 
@@ -13,6 +13,7 @@ terminal_assets=$4
 workbench_assets=$5
 deno_runtime=$6
 genui_runtime_assets=$7
+dependency_sbom=$8
 macos_directory="$app_bundle/Contents/MacOS"
 resources_directory="$app_bundle/Contents/Resources"
 native_renderer="$macos_directory/hyper-term"
@@ -22,6 +23,7 @@ packaged_mcp_connector="$macos_directory/hyper-term-mcp"
 packaged_terminal="$resources_directory/terminal"
 packaged_workbench="$resources_directory/workbench"
 packaged_runtime="$resources_directory/runtime"
+packaged_sbom="$resources_directory/SBOM.cdx.json"
 
 if [[ ! -d "$app_bundle" ]]; then
   echo "Native SDK app bundle is missing: $app_bundle" >&2
@@ -63,6 +65,10 @@ for runtime_asset in genui-compiler.js esbuild.wasm genui/preview.html build-man
     exit 1
   fi
 done
+if [[ ! -f "$dependency_sbom" ]]; then
+  echo "dependency SBOM is missing: $dependency_sbom" >&2
+  exit 1
+fi
 
 mv "$native_renderer" "$packaged_renderer"
 install -m 0755 "$desktop_supervisor" "$packaged_supervisor"
@@ -76,6 +82,7 @@ rm -rf "$packaged_runtime"
 mkdir -p "$packaged_runtime"
 cp -R "$genui_runtime_assets/." "$packaged_runtime/"
 install -m 0755 "$deno_runtime" "$packaged_runtime/deno"
+install -m 0644 "$dependency_sbom" "$packaged_sbom"
 
 if [[ ! -x "$packaged_supervisor" \
   || ! -x "$packaged_renderer" \
@@ -97,6 +104,10 @@ if [[ ! -f "$packaged_workbench/index.html" \
   || ! -f "$packaged_workbench/esbuild.wasm" \
   || ! -f "$packaged_workbench/genui/preview.html" ]]; then
   echo "assembled app is missing the trusted artifact Workbench" >&2
+  exit 1
+fi
+if [[ ! -f "$packaged_sbom" ]]; then
+  echo "assembled app is missing the dependency SBOM" >&2
   exit 1
 fi
 

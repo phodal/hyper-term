@@ -1,0 +1,49 @@
+{
+  "formatVersion": 1,
+  "workspaceCrates": {
+    "hyper-term-protocol": {
+      "license": "Apache-2.0",
+      "upstreamSpecifications": [
+        "https://agentclientprotocol.com/protocol/overview",
+        "https://modelcontextprotocol.io/specification/latest"
+      ],
+      "dependencies": ["serde", "serde_json", "uuid"],
+      "implementationProvenance": "Hyper Term-owned wire and domain types authored from public protocol contracts."
+    },
+    "hyper-term-core": {
+      "license": "Apache-2.0",
+      "upstreamSpecifications": [
+        "https://docs.rs/portable-pty/0.9.0/portable_pty/"
+      ],
+      "dependencies": ["portable-pty", "crossbeam-channel"],
+      "implementationProvenance": "Hyper Term-owned PTY lifecycle, transcript, projector, and bounded ordered-channel implementation."
+    },
+    "hyper-term-daemon": {
+      "license": "Apache-2.0",
+      "upstreamSpecifications": [
+        "https://modelcontextprotocol.io/specification/latest",
+        "https://specifications.freedesktop.org/secret-service/latest/"
+      ],
+      "dependencies": ["axum", "rmcp", "tokio"],
+      "implementationProvenance": "Hyper Term-owned authority, credential, permission, MCP, and desktop control planes."
+    },
+    "hyper-term-drivers": {
+      "license": "Apache-2.0",
+      "upstreamSpecifications": [
+        "https://agentclientprotocol.com/protocol/overview",
+        "https://modelcontextprotocol.io/specification/latest"
+      ],
+      "dependencies": ["agent-client-protocol", "rmcp", "reqwest"],
+      "implementationProvenance": "Hyper Term-owned adapters against the public ACP and MCP SDK contracts."
+    },
+    "hyper-term-sandbox": {
+      "license": "Apache-2.0",
+      "upstreamSpecifications": [
+        "https://github.com/containers/bubblewrap/blob/main/README.md",
+        "https://github.com/openai/codex/tree/main/codex-rs/sandboxing/src"
+      ],
+      "dependencies": ["libc", "process-wrap", "tokio"],
+      "implementationProvenance": "Hyper Term-owned sandbox launchers; macOS policy fragments are derived from the separately noticed Apache-2.0 Codex policies."
+    }
+  }
+}

@@ -52,6 +52,7 @@ fi
 "$hyper_deno" task build:terminal
 "$hyper_deno" task build:workbench
 "$hyper_deno" task build:runtime
+"$hyper_deno" task sbom
 HYPER_TERM_SOURCE_COMMIT="$hyper_source_commit" cargo build \
   --locked \
   --release \
@@ -79,7 +80,8 @@ native package \
   "$hyper_repo_root/dist/terminal" \
   "$hyper_repo_root/dist/workbench" \
   "$hyper_deno" \
-  "$hyper_repo_root/dist/runtime"
+  "$hyper_repo_root/dist/runtime" \
+  "$hyper_repo_root/dist/sbom/hyper-term.cdx.json"
 
 "$hyper_staging_app/Contents/MacOS/hyper-term" --help \
   | grep -F -- "--lima-image-sha256" >/dev/null
@@ -129,6 +131,10 @@ if [[ ! -x "$hyper_staging_app/Contents/Resources/runtime/deno" \
   || ! -f "$hyper_staging_app/Contents/Resources/runtime/acp/node_modules/@agentclientprotocol/codex-acp/dist/index.js" \
   || ! -f "$hyper_staging_app/Contents/Resources/runtime/acp/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js" ]]; then
   echo "packaged brokered GenUI/ACP runtime is unavailable" >&2
+  exit 1
+fi
+if [[ ! -f "$hyper_staging_app/Contents/Resources/SBOM.cdx.json" ]]; then
+  echo "packaged dependency SBOM is unavailable" >&2
   exit 1
 fi
 

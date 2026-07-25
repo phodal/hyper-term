@@ -15,3 +15,16 @@ OpenAI Codex is licensed under the Apache License, Version 2.0. The repository
 is available at <https://github.com/openai/codex>.
 
 Copyright 2025 OpenAI
+
+## Dependency inventory and non-SPDX terms
+
+`THIRD_PARTY_POLICY.json` is the reviewed license and provenance policy for the
+resolved Cargo, Deno, JSR, and packaged ACP dependency graphs. The generated
+CycloneDX inventory is published as `hyper-term.cdx.json` and is also embedded
+in the macOS application at `Contents/Resources/SBOM.cdx.json`.
+
+The packaged `@anthropic-ai/claude-agent-sdk` packages do not declare an SPDX
+open-source license. Their package metadata points to Anthropic's legal
+agreements. Hyper Term therefore records the exact reviewed `0.3.207` packages
+as `LicenseRef-Anthropic-Legal-Agreements`; changing that version or observed
+license text fails the automated provenance gate and requires a fresh review.

@@ -1,0 +1,171 @@
+{
+  "formatVersion": 1,
+  "project": {
+    "name": "hyper-term",
+    "version": "0.1.0",
+    "license": "Apache-2.0"
+  },
+  "allowedLicenseExpressions": [
+    "(MIT OR Apache-2.0) AND Unicode-3.0",
+    "Apache-2.0",
+    "Apache-2.0 / MIT",
+    "Apache-2.0 AND ISC",
+    "Apache-2.0 OR BSL-1.0",
+    "Apache-2.0 OR ISC OR MIT",
+    "Apache-2.0 OR MIT",
+    "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
+    "Apache-2.0/MIT",
+    "BSD-2-Clause",
+    "BSD-2-Clause OR Apache-2.0",
+    "BSD-2-Clause OR Apache-2.0 OR MIT",
+    "BSD-3-Clause",
+    "CC0-1.0 OR MIT-0 OR Apache-2.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "ISC AND (Apache-2.0 OR ISC)",
+    "ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)",
+    "MIT",
+    "MIT AND BSD-3-Clause",
+    "MIT OR Apache-2.0",
+    "MIT OR Apache-2.0 OR LGPL-2.1-or-later",
+    "MIT OR Apache-2.0 OR Zlib",
+    "MIT/Apache-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Unlicense OR MIT",
+    "Unlicense/MIT",
+    "Zlib OR Apache-2.0 OR MIT"
+  ],
+  "licenseNormalizations": {
+    "Apache-2.0 / MIT": "Apache-2.0 OR MIT",
+    "Apache-2.0/MIT": "Apache-2.0 OR MIT",
+    "MIT/Apache-2.0": "MIT OR Apache-2.0",
+    "Unlicense/MIT": "Unlicense OR MIT"
+  },
+  "forbiddenSourceFragments": [
+    "/Users/phodal/ai/warp",
+    "github.com/warpdotdev/warp",
+    "git@github.com:warpdotdev/warp"
+  ],
+  "licenseOverrides": {
+    "npm:@anthropic-ai/claude-agent-sdk@0.3.207": {
+      "observed": "SEE LICENSE IN README.md",
+      "licenseRef": "LicenseRef-Anthropic-Legal-Agreements",
+      "evidence": "runtime/acp/node_modules/@anthropic-ai/claude-agent-sdk/README.md",
+      "source": "https://code.claude.com/docs/en/legal-and-compliance"
+    },
+    "npm:@anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.207": {
+      "observed": "SEE LICENSE IN LICENSE.md",
+      "licenseRef": "LicenseRef-Anthropic-Legal-Agreements",
+      "evidence": "runtime/acp/node_modules/@anthropic-ai/claude-agent-sdk-darwin-arm64/LICENSE.md",
+      "source": "https://code.claude.com/docs/en/legal-and-compliance"
+    },
+    "npm:@anthropic-ai/claude-agent-sdk-darwin-x64@0.3.207": {
+      "observed": "SEE LICENSE IN LICENSE.md",
+      "licenseRef": "LicenseRef-Anthropic-Legal-Agreements",
+      "evidence": "runtime/acp/node_modules/@anthropic-ai/claude-agent-sdk-darwin-x64/LICENSE.md",
+      "source": "https://code.claude.com/docs/en/legal-and-compliance"
+    },
+    "npm:@anthropic-ai/claude-agent-sdk-linux-arm64@0.3.207": {
+      "observed": "SEE LICENSE IN LICENSE.md",
+      "licenseRef": "LicenseRef-Anthropic-Legal-Agreements",
+      "evidence": "runtime/acp/node_modules/@anthropic-ai/claude-agent-sdk-linux-arm64/LICENSE.md",
+      "source": "https://code.claude.com/docs/en/legal-and-compliance"
+    },
+    "npm:@anthropic-ai/claude-agent-sdk-linux-arm64-musl@0.3.207": {
+      "observed": "SEE LICENSE IN LICENSE.md",
+      "licenseRef": "LicenseRef-Anthropic-Legal-Agreements",
+      "evidence": "runtime/acp/node_modules/@anthropic-ai/claude-agent-sdk-linux-arm64-musl/LICENSE.md",
+      "source": "https://code.claude.com/docs/en/legal-and-compliance"
+    },
+    "npm:@anthropic-ai/claude-agent-sdk-linux-x64@0.3.207": {
+      "observed": "SEE LICENSE IN LICENSE.md",
+      "licenseRef": "LicenseRef-Anthropic-Legal-Agreements",
+      "evidence": "runtime/acp/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/LICENSE.md",
+      "source": "https://code.claude.com/docs/en/legal-and-compliance"
+    },
+    "npm:@anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.207": {
+      "observed": "SEE LICENSE IN LICENSE.md",
+      "licenseRef": "LicenseRef-Anthropic-Legal-Agreements",
+      "evidence": "runtime/acp/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64-musl/LICENSE.md",
+      "source": "https://code.claude.com/docs/en/legal-and-compliance"
+    },
+    "npm:@anthropic-ai/claude-agent-sdk-win32-arm64@0.3.207": {
+      "observed": "SEE LICENSE IN LICENSE.md",
+      "licenseRef": "LicenseRef-Anthropic-Legal-Agreements",
+      "evidence": "runtime/acp/node_modules/@anthropic-ai/claude-agent-sdk-win32-arm64/LICENSE.md",
+      "source": "https://code.claude.com/docs/en/legal-and-compliance"
+    },
+    "npm:@anthropic-ai/claude-agent-sdk-win32-x64@0.3.207": {
+      "observed": "SEE LICENSE IN LICENSE.md",
+      "licenseRef": "LicenseRef-Anthropic-Legal-Agreements",
+      "evidence": "runtime/acp/node_modules/@anthropic-ai/claude-agent-sdk-win32-x64/LICENSE.md",
+      "source": "https://code.claude.com/docs/en/legal-and-compliance"
+    }
+  },
+  "jsrPackages": {
+    "@std/assert@1.0.19": {
+      "license": "MIT",
+      "source": "https://jsr.io/@std/assert/1.0.19"
+    },
+    "@std/internal@1.0.14": {
+      "license": "MIT",
+      "source": "https://jsr.io/@std/internal/1.0.14"
+    },
+    "@std/path@1.1.4": {
+      "license": "MIT",
+      "source": "https://jsr.io/@std/path/1.1.4"
+    }
+  },
+  "denoRoots": [
+    "apps/terminal/src/main.ts",
+    "apps/workbench/src/main.tsx",
+    "apps/workbench/src/genui/compiler.worker.ts",
+    "apps/workbench/genui/preview-shell.ts",
+    "runtime/genui-compiler.ts"
+  ],
+  "pinAssertions": [
+    {
+      "path": ".github/workflows/ci.yml",
+      "contains": [
+        "NATIVE_SDK_COMMIT: 57bf56bc58058768d436099c1005bfc66bd55ac3",
+        "NATIVE_SDK_VERSION: 0.5.3",
+        "deno-version: 2.9.3"
+      ]
+    },
+    {
+      "path": ".github/workflows/release.yml",
+      "contains": [
+        "NATIVE_SDK_COMMIT: 57bf56bc58058768d436099c1005bfc66bd55ac3",
+        "NATIVE_SDK_VERSION: 0.5.3",
+        "deno-version: 2.9.3"
+      ]
+    }
+  ],
+  "declaredComponents": [
+    {
+      "ecosystem": "tool",
+      "name": "deno",
+      "version": "2.9.3",
+      "license": "MIT",
+      "source": "https://github.com/denoland/deno/releases/tag/v2.9.3",
+      "scope": "bundled-runtime"
+    },
+    {
+      "ecosystem": "tool",
+      "name": "native-sdk",
+      "version": "0.5.3",
+      "license": "Apache-2.0",
+      "source": "https://github.com/vercel-labs/native/tree/57bf56bc58058768d436099c1005bfc66bd55ac3",
+      "scope": "build-and-linked-runtime"
+    },
+    {
+      "ecosystem": "derived-source",
+      "name": "openai-codex-seatbelt-policies",
+      "version": "66bc5378e65137e763d232c85a43218a8847070c",
+      "license": "Apache-2.0",
+      "source": "https://github.com/openai/codex/tree/main/codex-rs/sandboxing/src",
+      "scope": "derived-source"
+    }
+  ]
+}

@@ -39,12 +39,16 @@
     "react/jsx-runtime": "npm:react@19.2.7/jsx-runtime"
   },
   "tasks": {
-    "check": "deno task check:design && deno task check:size && deno fmt --check apps scripts runtime deno.json && deno lint apps scripts runtime && deno check apps/terminal/src/main.ts apps/workbench/src/main.tsx apps/workbench/src/genui/compiler.worker.ts apps/workbench/genui/preview-shell.ts runtime/genui-compiler.ts scripts/*.ts",
+    "check": "deno task check:design && deno task check:size && deno task provenance:check && deno fmt --check apps scripts runtime deno.json THIRD_PARTY_POLICY.json docs/provenance/capability-crates.json && deno lint apps scripts runtime && deno check apps/terminal/src/main.ts apps/workbench/src/main.tsx apps/workbench/src/genui/compiler.worker.ts apps/workbench/genui/preview-shell.ts runtime/genui-compiler.ts scripts/*.ts",
     "check:design": "deno run --allow-read --allow-env designmd lint DESIGN.md && deno test --allow-read --allow-env scripts/check_design_adapters_spec.ts && deno run --allow-read --allow-env scripts/check_design_adapters.ts",
     "check:size": "deno run --allow-read=apps,crates,runtime,scripts scripts/check_source_size.ts",
+    "provenance:check": "deno task install:acp-runtime && deno run --allow-read --allow-run --allow-write=.zig-cache/provenance scripts/check_third_party_provenance.ts --output .zig-cache/provenance/hyper-term.cdx.json",
+    "sbom": "deno task install:acp-runtime && deno run --allow-read --allow-run --allow-write=dist/sbom scripts/check_third_party_provenance.ts --output dist/sbom/hyper-term.cdx.json",
     "test": "deno run --allow-read --allow-write=.zig-cache scripts/copy_esbuild_wasm.ts test && deno test --allow-read=.",
     "render:readme": "cd packages/native-svg && zig build render-readme",
     "check:readme-svg": "cd packages/native-svg && zig build check-readme",
+    "snapshot:update": "cd packages/native-svg && zig build snapshot-update",
+    "snapshot:check": "cd packages/native-svg && zig build snapshot-check",
     "test:native-svg": "cd packages/native-svg && zig build test",
     "clean:workbench": "deno run --allow-write=dist scripts/clean_workbench.ts",
     "clean:terminal": "deno run --allow-write=dist scripts/clean_terminal.ts",

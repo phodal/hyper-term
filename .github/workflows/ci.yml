@@ -21,6 +21,49 @@ env:
   NATIVE_SDK_VERSION: 0.5.3
 
 jobs:
+  validate-linux-sandbox:
+    name: Validate Linux sandbox
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+
+      - name: Install Linux authority dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes bubblewrap libsecret-tools
+          if sysctl kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
+            sudo sysctl --write kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          /usr/bin/bwrap --version
+          /usr/bin/secret-tool --help >/dev/null
+
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          rustup default 1.95.0
+
+      - name: Check the Linux Rust boundary
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo check --workspace --all-targets --locked
+
+      - name: Exercise real bubblewrap negative boundaries
+        env:
+          HYPER_TERM_REQUIRE_BWRAP: "1"
+        run: |
+          cargo test --locked --package hyper-term-sandbox
+          cargo test --locked --package hyper-term-drivers \
+            process::tests::resident_memory_pressure_kills_only_the_driver_and_preserves_uncertainty
+
+      - name: Exercise Linux Secret Service adapter fixtures
+        run: |
+          cargo test --locked --package hyper-term-daemon --lib -j1 linux_secret_service::tests
+          cargo test --locked --package hyper-term-daemon --lib -j1 \
+            remote_mcp_config::tests::private_config_compiles_a_redacted_linux_secret_service_reference
+
   validate-macos:
     name: Validate macOS application
     runs-on: macos-15
@@ -86,6 +129,7 @@ jobs:
           deno task build:workbench
           deno task build:runtime
           deno task assemble:web
+          deno task sbom
 
       - name: Verify real Deno LSP and packaged ACP adapters
         run: |
@@ -144,6 +188,12 @@ jobs:
           native test
           native build --release=fast -Dautomation=true -Dtrace=off
 
+      - name: Verify deterministic Native UI snapshots
+        run: |
+          deno task test:native-svg
+          deno task snapshot:check
+          deno task check:readme-svg
+
       - name: Run integrated macOS desktop smokes
         env:
           HYPER_TERM_SMOKE_ARTIFACT_DIR: ${{ github.workspace }}/dist/smoke/macos
@@ -193,4 +243,12 @@ jobs:
           path: dist/web-renderers
           if-no-files-found: error
           include-hidden-files: true
+          retention-days: 7
+
+      - name: Upload dependency SBOM
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dependency-sbom-${{ github.run_attempt }}
+          path: dist/sbom/hyper-term.cdx.json
+          if-no-files-found: error
           retention-days: 7
