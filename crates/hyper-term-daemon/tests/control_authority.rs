@@ -1,18 +1,16 @@
 #![cfg(unix)]
 
-use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 
 use hyper_term_daemon::{
-    AgentCapabilityPolicy, BrokeredMcpRuntimeConfig, ControlClient, ControlClientError,
-    DaemonState, spawn_agent_capability_server, spawn_agent_capability_server_with_policy,
+    AgentCapabilityClient, AgentCapabilityClientError, AgentCapabilityPolicy,
+    BrokeredMcpRuntimeConfig, ControlClient, DaemonState, spawn_agent_capability_server,
+    spawn_agent_capability_server_with_policy,
 };
 use hyper_term_protocol::{
-    ApprovalDetailDigest, BlockId, BlockPayload, ControlRequest, ControlResponse,
-    GenUiArtifactCandidate, GenUiCompilerIdentity, MessageRole, OperationAction,
-    OperationCompletion, OperationId, OperationKind, OperationOutcome, OperationState, RiskClass,
-    TaskId, TerminalSize, WireFrame, canonical_mcp_json_bytes,
+    AgentCapabilityRequest, AgentCapabilityRequestId, AgentCapabilityResponse, BlockPayload,
+    OperationId, OperationOutcome, OperationState, TaskId, canonical_mcp_json_bytes,
 };
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
@@ -20,7 +18,7 @@ use tempfile::tempdir;
 const TIMEOUT: Duration = Duration::from_secs(3);
 
 #[test]
-fn agent_capability_endpoint_is_private_task_scoped_and_cannot_self_approve() {
+fn agent_capability_endpoint_is_a_private_narrow_task_scoped_protocol() {
     let directory = tempdir().unwrap();
     let socket_root = directory.path().join("agent-session");
     let socket = socket_root.join("mcp.sock");
@@ -57,107 +55,49 @@ fn agent_capability_endpoint_is_private_task_scoped_and_cannot_self_approve() {
         0o600
     );
 
-    let mut client = ControlClient::connect(&socket, TIMEOUT).unwrap();
-    assert_denied(client.request(
-        ControlRequest::CreateTask {
-            title: "forged task".into(),
-        },
-        TIMEOUT,
-    ));
-    assert_denied(client.request(
-        ControlRequest::OpenUserShell {
-            cwd: None,
-            size: TerminalSize {
-                cols: 80,
-                rows: 24,
-                pixel_width: 0,
-                pixel_height: 0,
-            },
-        },
-        TIMEOUT,
-    ));
-    assert_denied(client.request(
-        ControlRequest::GetBlockSnapshot {
-            task_id: bound_task,
-        },
-        TIMEOUT,
-    ));
-    assert_denied(client.request(
-        ControlRequest::ProposeOperation {
-            task_id: bound_task,
-            kind: OperationKind::McpTool,
-            action: OperationAction::Opaque {
-                kind: "hyper_term.diff.review".into(),
-                payload_digest: "a".repeat(64),
-            },
-            summary: "forged generic proposal".into(),
-            risk: RiskClass::ReadOnly,
-            required_capabilities: vec!["diff_review".into()],
-        },
-        TIMEOUT,
-    ));
-    assert_denied(client.request(proposal(other_task), TIMEOUT));
+    // A client that can encode CreateTask, OpenUserShell, DecidePermission,
+    // terminal input, snapshots, or generic operation transitions cannot even
+    // complete the dedicated protocol handshake.
+    assert!(ControlClient::connect(&socket, TIMEOUT).is_err());
 
-    let (operation_id, revision) = match client.request(proposal(bound_task), TIMEOUT).unwrap() {
-        ControlResponse::OperationUpdated {
+    let mut client = AgentCapabilityClient::connect(&socket, TIMEOUT).unwrap();
+    let connector_request_id = AgentCapabilityRequestId::Unsigned(7);
+    let (operation_id, revision) = proposed_operation(&mut client, connector_request_id.clone());
+
+    // The task is listener-bound and absent from every connector message.
+    assert!(
+        state
+            .block_snapshot(other_task)
+            .unwrap()
+            .blocks
+            .iter()
+            .all(|block| !matches!(block.payload, BlockPayload::Operation { .. }))
+    );
+    assert!(
+        state
+            .block_snapshot(bound_task)
+            .unwrap()
+            .blocks
+            .iter()
+            .any(|block| {
+                matches!(
+                    block.payload,
+                    BlockPayload::Operation {
+                        operation_id: id,
+                        state: OperationState::WaitingHuman,
+                        ..
+                    } if id == operation_id
+                )
+            })
+    );
+
+    // Connector request identity is part of the server-side binding.
+    assert_capability_error(client.request(
+        run_request(
+            AgentCapabilityRequestId::Unsigned(8),
             operation_id,
             revision,
-            state: OperationState::WaitingHuman,
-        } => (operation_id, revision),
-        response => panic!("unexpected proposal response: {response:?}"),
-    };
-    let proposal_digest = diff_proposal_digest();
-    assert_denied(client.request(
-        ControlRequest::DecidePermission {
-            task_id: bound_task,
-            operation_id,
-            expected_revision: revision,
-            approval_detail_digest: ApprovalDetailDigest::parse("a".repeat(64)).unwrap(),
-            decision: hyper_term_protocol::PermissionDecision::AllowOnce,
-        },
-        TIMEOUT,
-    ));
-    assert_denied(client.request(
-        ControlRequest::BeginOperation {
-            task_id: bound_task,
-            operation_id,
-            expected_revision: revision,
-        },
-        TIMEOUT,
-    ));
-    assert_denied(client.request(
-        ControlRequest::ExecuteBrokeredMcpTool {
-            task_id: bound_task,
-            operation_id,
-            expected_revision: revision,
-            tool_name: "hyper_term.diff.review".into(),
-            proposal_digest: proposal_digest.clone(),
-            arguments: diff_arguments(),
-        },
-        TIMEOUT,
-    ));
-    assert_denied(client.request(
-        ControlRequest::CompleteOperation {
-            task_id: bound_task,
-            operation_id,
-            expected_revision: revision,
-            completion: OperationCompletion {
-                executor: "forged-agent".into(),
-                succeeded: true,
-                outcome: Some(OperationOutcome::Succeeded),
-                summary: "forged receipt".into(),
-                result_digest: None,
-            },
-        },
-        TIMEOUT,
-    ));
-    assert_denied(client.request(
-        ControlRequest::AcceptGenUiArtifact {
-            task_id: bound_task,
-            operation_id,
-            expected_revision: revision,
-            candidate: genui_candidate(),
-        },
+        ),
         TIMEOUT,
     ));
 
@@ -171,29 +111,26 @@ fn agent_capability_endpoint_is_private_task_scoped_and_cannot_self_approve() {
         .unwrap();
     let first_execution = run_authorized_diff(
         &mut client,
-        bound_task,
+        connector_request_id.clone(),
         operation_id,
         authorized.revision,
-        &proposal_digest,
     );
     assert!(!first_execution.is_error, "{first_execution:?}");
     assert_eq!(first_execution.outcome, OperationOutcome::Succeeded);
     let replayed_execution = run_authorized_diff(
         &mut client,
-        bound_task,
+        connector_request_id,
         operation_id,
         authorized.revision,
-        &proposal_digest,
     );
     assert_eq!(replayed_execution, first_execution);
 
     while client.recv_timeout(Duration::from_millis(20)).is_ok() {}
-
     state
         .append_message(
             other_task,
-            BlockId::new(),
-            MessageRole::Agent,
+            hyper_term_protocol::BlockId::new(),
+            hyper_term_protocol::MessageRole::Agent,
             None,
             "other task event".into(),
         )
@@ -201,29 +138,16 @@ fn agent_capability_endpoint_is_private_task_scoped_and_cannot_self_approve() {
     state
         .append_message(
             bound_task,
-            BlockId::new(),
-            MessageRole::Agent,
+            hyper_term_protocol::BlockId::new(),
+            hyper_term_protocol::MessageRole::Agent,
             None,
             "bound task event".into(),
         )
         .unwrap();
-
-    for _ in 0..8 {
-        match client.recv_timeout(TIMEOUT).unwrap() {
-            WireFrame::Response(envelope) => match envelope.response {
-                ControlResponse::Event { event } if event.task_id == bound_task => return,
-                ControlResponse::Event { event } => {
-                    panic!(
-                        "capability endpoint leaked event for task {}",
-                        event.task_id
-                    )
-                }
-                _ => {}
-            },
-            frame => panic!("unexpected capability frame: {frame:?}"),
-        }
-    }
-    panic!("bound task event was not delivered");
+    assert!(matches!(
+        client.recv_timeout(Duration::from_millis(100)),
+        Err(AgentCapabilityClientError::Timeout)
+    ));
 }
 
 #[test]
@@ -239,19 +163,22 @@ fn agent_capability_exposes_only_the_registered_tool_catalog() {
         .unwrap();
     let policy = AgentCapabilityPolicy::new(task_id, ["hyper_term.diff.review".into()]).unwrap();
     let _server = spawn_agent_capability_server_with_policy(&socket, state, policy).unwrap();
-    let mut client = ControlClient::connect(&socket, TIMEOUT).unwrap();
+    let mut client = AgentCapabilityClient::connect(&socket, TIMEOUT).unwrap();
 
-    assert_denied(client.request(
-        ControlRequest::ProposeBrokeredMcpTool {
-            task_id,
+    assert_capability_error(client.request(
+        AgentCapabilityRequest::ProposeTool {
+            connector_request_id: AgentCapabilityRequestId::Unsigned(1),
             tool_name: "hyper_term.genui.compile".into(),
             arguments: serde_json::json!({}),
+            proposal_digest: "a".repeat(64),
         },
         TIMEOUT,
     ));
     assert!(matches!(
-        client.request(proposal(task_id), TIMEOUT).unwrap(),
-        ControlResponse::OperationUpdated {
+        client
+            .request(proposal(AgentCapabilityRequestId::Unsigned(2)), TIMEOUT)
+            .unwrap(),
+        AgentCapabilityResponse::ProposalAccepted {
             state: OperationState::WaitingHuman,
             ..
         }
@@ -268,8 +195,9 @@ fn dropping_capability_revokes_connections_and_cancels_pending_operations() {
         .register_brokered_mcp_runtime(task_id, BrokeredMcpRuntimeConfig::default())
         .unwrap();
     let server = spawn_agent_capability_server(&socket, state.clone(), task_id).unwrap();
-    let mut client = ControlClient::connect(&socket, TIMEOUT).unwrap();
-    let (operation_id, revision) = proposed_operation(&mut client, task_id);
+    let mut client = AgentCapabilityClient::connect(&socket, TIMEOUT).unwrap();
+    let (operation_id, revision) =
+        proposed_operation(&mut client, AgentCapabilityRequestId::Unsigned(1));
     state
         .decide_permission(
             task_id,
@@ -301,12 +229,21 @@ fn invalid_request_budget_revokes_the_whole_capability() {
         .unwrap();
     let _server =
         spawn_agent_capability_server_with_policy(&socket, state.clone(), policy).unwrap();
-    let mut observer = ControlClient::connect(&socket, TIMEOUT).unwrap();
-    let (operation_id, _) = proposed_operation(&mut observer, task_id);
-    let mut attacker = ControlClient::connect(&socket, TIMEOUT).unwrap();
+    let mut observer = AgentCapabilityClient::connect(&socket, TIMEOUT).unwrap();
+    let (operation_id, _) =
+        proposed_operation(&mut observer, AgentCapabilityRequestId::Unsigned(1));
+    let mut attacker = AgentCapabilityClient::connect(&socket, TIMEOUT).unwrap();
 
     for _ in 0..2 {
-        assert_denied(attacker.request(ControlRequest::GetBlockSnapshot { task_id }, TIMEOUT));
+        assert!(matches!(
+            attacker.request(
+                AgentCapabilityRequest::Hello {
+                    protocol_version: hyper_term_protocol::AGENT_CAPABILITY_PROTOCOL_VERSION,
+                },
+                TIMEOUT,
+            ),
+            Ok(AgentCapabilityResponse::Error { .. })
+        ));
     }
 
     wait_for_operation_state(&state, task_id, operation_id, OperationState::Cancelled);
@@ -328,16 +265,22 @@ fn expired_capability_cancels_work_that_was_not_dispatched() {
         .unwrap();
     let _server =
         spawn_agent_capability_server_with_policy(&socket, state.clone(), policy).unwrap();
-    let mut client = ControlClient::connect(&socket, TIMEOUT).unwrap();
-    let (operation_id, _) = proposed_operation(&mut client, task_id);
+    let mut client = AgentCapabilityClient::connect(&socket, TIMEOUT).unwrap();
+    let (operation_id, _) = proposed_operation(&mut client, AgentCapabilityRequestId::Unsigned(1));
 
     wait_for_operation_state(&state, task_id, operation_id, OperationState::Cancelled);
     assert_disconnected(&mut client);
 }
 
-fn proposed_operation(client: &mut ControlClient, task_id: TaskId) -> (OperationId, u64) {
-    match client.request(proposal(task_id), TIMEOUT).unwrap() {
-        ControlResponse::OperationUpdated {
+fn proposed_operation(
+    client: &mut AgentCapabilityClient,
+    connector_request_id: AgentCapabilityRequestId,
+) -> (OperationId, u64) {
+    match client
+        .request(proposal(connector_request_id), TIMEOUT)
+        .unwrap()
+    {
+        AgentCapabilityResponse::ProposalAccepted {
             operation_id,
             revision,
             state: OperationState::WaitingHuman,
@@ -378,14 +321,14 @@ fn wait_for_operation_state(
     }
 }
 
-fn assert_disconnected(client: &mut ControlClient) {
+fn assert_disconnected(client: &mut AgentCapabilityClient) {
     let deadline = Instant::now() + TIMEOUT;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         assert!(!remaining.is_zero(), "capability connection remained open");
         match client.recv_timeout(remaining) {
             Ok(_) => continue,
-            Err(ControlClientError::Timeout) => {
+            Err(AgentCapabilityClientError::Timeout) => {
                 panic!("capability connection remained open until timeout")
             }
             Err(_) => return,
@@ -393,10 +336,26 @@ fn assert_disconnected(client: &mut ControlClient) {
     }
 }
 
-fn proposal(task_id: hyper_term_protocol::TaskId) -> ControlRequest {
-    ControlRequest::ProposeBrokeredMcpTool {
-        task_id,
+fn proposal(connector_request_id: AgentCapabilityRequestId) -> AgentCapabilityRequest {
+    AgentCapabilityRequest::ProposeTool {
+        connector_request_id,
         tool_name: "hyper_term.diff.review".into(),
+        arguments: diff_arguments(),
+        proposal_digest: diff_proposal_digest(),
+    }
+}
+
+fn run_request(
+    connector_request_id: AgentCapabilityRequestId,
+    operation_id: OperationId,
+    revision: u64,
+) -> AgentCapabilityRequest {
+    AgentCapabilityRequest::RunAuthorizedTool {
+        connector_request_id,
+        operation_id,
+        expected_revision: revision,
+        tool_name: "hyper_term.diff.review".into(),
+        proposal_digest: diff_proposal_digest(),
         arguments: diff_arguments(),
     }
 }
@@ -419,54 +378,26 @@ fn diff_proposal_digest() -> String {
 }
 
 fn run_authorized_diff(
-    client: &mut ControlClient,
-    task_id: hyper_term_protocol::TaskId,
-    operation_id: hyper_term_protocol::OperationId,
+    client: &mut AgentCapabilityClient,
+    connector_request_id: AgentCapabilityRequestId,
+    operation_id: OperationId,
     revision: u64,
-    proposal_digest: &str,
 ) -> hyper_term_protocol::BrokeredMcpToolExecution {
     match client
         .request(
-            ControlRequest::RunAuthorizedBrokeredMcpTool {
-                task_id,
-                operation_id,
-                expected_revision: revision,
-                tool_name: "hyper_term.diff.review".into(),
-                proposal_digest: proposal_digest.into(),
-                arguments: diff_arguments(),
-            },
+            run_request(connector_request_id, operation_id, revision),
             TIMEOUT,
         )
         .unwrap()
     {
-        ControlResponse::BrokeredMcpToolExecuted { execution } => execution,
+        AgentCapabilityResponse::ToolExecuted { execution, .. } => execution,
         response => panic!("unexpected run response: {response:?}"),
     }
 }
 
-fn genui_candidate() -> GenUiArtifactCandidate {
-    GenUiArtifactCandidate {
-        schema_version: 1,
-        source_revision: 1,
-        entrypoint: "/App.tsx".into(),
-        source_files: BTreeMap::from([("/App.tsx".into(), "export default () => null;".into())]),
-        bundle: "bundle".into(),
-        css: String::new(),
-        source_map: "{}".into(),
-        content_digest: "a".repeat(64),
-        compiler: GenUiCompilerIdentity {
-            name: "esbuild-wasm".into(),
-            version: "test".into(),
-        },
-        diagnostics: Vec::new(),
-    }
-}
-
-fn assert_denied(response: Result<ControlResponse, ControlClientError>) {
+fn assert_capability_error(response: Result<AgentCapabilityResponse, AgentCapabilityClientError>) {
     assert!(matches!(
         response.unwrap(),
-        ControlResponse::Error { code, message }
-            if code == "authority_denied"
-                && message == "request is not allowed for this connection"
+        AgentCapabilityResponse::Error { code, .. } if code == "invalid_request"
     ));
 }

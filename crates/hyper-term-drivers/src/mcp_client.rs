@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,15 +9,16 @@ use hyper_term_core::{
     OperationRecord, SandboxCompileRequest, SandboxLauncher, sandbox_profile_digest,
 };
 use hyper_term_protocol::{
-    Actor, EXECUTION_CONTEXT_SCHEMA_VERSION, ExecutionMode, LOCAL_MCP_LAUNCH_SCHEMA_VERSION,
-    LOCAL_MCP_TOOL_CALL_SCHEMA_VERSION, LocalMcpCredentialScope, LocalMcpServerLaunch,
-    LocalMcpServerLifecycle, LocalMcpServerRuntimeReceipt, LocalMcpToolCall,
-    LocalMcpToolCallReceipt, LocalMcpToolContractReceipt, McpArgumentsDigest,
-    McpCapabilitiesDigest, McpCatalogDigest, McpRuntimeIdentityDigest, McpToolContractDigest,
-    McpToolResultDigest, OperationAction, OperationKind, OperationState, ResolvedExecutionContext,
-    SandboxLifetime, SandboxProfile, TerminalCommand,
+    Actor, CredentialLeaseReceipt, CredentialRequirement, EXECUTION_CONTEXT_SCHEMA_VERSION,
+    ExecutionMode, LOCAL_MCP_LAUNCH_SCHEMA_VERSION, LOCAL_MCP_TOOL_CALL_SCHEMA_VERSION,
+    LocalMcpCredentialScope, LocalMcpServerLaunch, LocalMcpServerLifecycle,
+    LocalMcpServerRuntimeReceipt, LocalMcpToolCall, LocalMcpToolCallReceipt,
+    LocalMcpToolContractReceipt, McpArgumentsDigest, McpCapabilitiesDigest, McpCatalogDigest,
+    McpRuntimeIdentityDigest, McpToolContractDigest, McpToolResultDigest, OperationAction,
+    OperationKind, OperationState, ResolvedExecutionContext, SandboxLifetime, SandboxProfile,
+    TerminalCommand,
 };
-use hyper_term_sandbox::MacOsSeatbeltLauncher;
+use hyper_term_sandbox::NativeSandboxLauncher;
 use process_wrap::tokio::{CommandWrap, KillOnDrop, ProcessGroup};
 use rmcp::model::{CallToolRequestParams, CallToolResult};
 use rmcp::service::RunningService;
@@ -64,6 +65,82 @@ pub struct PreparedLocalMcpServer {
     pub arguments: Vec<OsString>,
     pub environment: BTreeMap<String, OsString>,
     pub sandbox: SandboxProfile,
+    credential_requirements: Vec<CredentialRequirement>,
+    runtime_temp: PathBuf,
+}
+
+impl PreparedLocalMcpServer {
+    pub fn credential_requirements(&self) -> &[CredentialRequirement] {
+        &self.credential_requirements
+    }
+
+    pub fn runtime_temp(&self) -> &Path {
+        &self.runtime_temp
+    }
+}
+
+pub struct MaterializedProcessEnvironment {
+    variables: BTreeMap<String, String>,
+    receipts: Vec<CredentialLeaseReceipt>,
+    private_files: Vec<PathBuf>,
+}
+
+impl MaterializedProcessEnvironment {
+    pub fn new(
+        variables: BTreeMap<String, String>,
+        receipts: Vec<CredentialLeaseReceipt>,
+        private_files: Vec<PathBuf>,
+    ) -> Result<Self, LocalMcpPlanError> {
+        if variables.len() != receipts.len()
+            || variables.iter().any(|(name, value)| {
+                name.is_empty()
+                    || name.contains('=')
+                    || name.contains('\0')
+                    || value.is_empty()
+                    || value.contains('\0')
+            })
+        {
+            for path in private_files {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(LocalMcpPlanError::InvalidMaterializedCredentials);
+        }
+        Ok(Self {
+            variables,
+            receipts,
+            private_files,
+        })
+    }
+
+    pub fn empty() -> Self {
+        Self {
+            variables: BTreeMap::new(),
+            receipts: Vec::new(),
+            private_files: Vec::new(),
+        }
+    }
+
+    pub fn credential_receipts(&self) -> &[CredentialLeaseReceipt] {
+        &self.receipts
+    }
+
+    fn zeroize_values(&mut self) {
+        for value in self.variables.values_mut() {
+            // Replacing every UTF-8 byte with zero preserves the String's
+            // validity while removing the brokered value from this buffer.
+            unsafe { value.as_bytes_mut().fill(0) };
+        }
+        self.variables.clear();
+    }
+}
+
+impl Drop for MaterializedProcessEnvironment {
+    fn drop(&mut self) {
+        self.zeroize_values();
+        for path in self.private_files.drain(..) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 pub struct AuthorizedLocalMcpServer {
@@ -91,6 +168,7 @@ pub struct ManagedLocalMcpClient {
     receipt: LocalMcpServerRuntimeReceipt,
     stderr_tail: Arc<Mutex<VecDeque<u8>>>,
     stderr_reader: JoinHandle<()>,
+    _materialized_environment: MaterializedProcessEnvironment,
 }
 
 pub fn authorize_local_mcp_server(
@@ -127,7 +205,7 @@ pub fn authorize_local_mcp_server(
             })
             .collect::<Result<_, _>>()?,
     };
-    let sandbox_launch = MacOsSeatbeltLauncher
+    let sandbox_launch = NativeSandboxLauncher
         .compile(&SandboxCompileRequest {
             operation_id: operation.operation_id,
             operation_revision: operation.revision,
@@ -279,6 +357,28 @@ impl ManagedLocalMcpClient {
         startup_timeout: Duration,
         discovery_timeout: Duration,
     ) -> Result<Self, LocalMcpClientError> {
+        Self::launch_materialized(
+            authorized,
+            MaterializedProcessEnvironment::empty(),
+            startup_timeout,
+            discovery_timeout,
+        )
+        .await
+    }
+
+    pub async fn launch_materialized(
+        authorized: AuthorizedLocalMcpServer,
+        mut materialized: MaterializedProcessEnvironment,
+        startup_timeout: Duration,
+        discovery_timeout: Duration,
+    ) -> Result<Self, LocalMcpClientError> {
+        if materialized
+            .variables
+            .keys()
+            .any(|name| authorized.sandbox_launch.command.env.contains_key(name))
+        {
+            return Err(LocalMcpClientError::CredentialCollision);
+        }
         let mut command = tokio::process::Command::new(&authorized.sandbox_launch.command.program);
         command
             .args(&authorized.sandbox_launch.command.args)
@@ -291,7 +391,8 @@ impl ManagedLocalMcpClient {
                     .ok_or(LocalMcpClientError::InvalidSandboxLaunch)?,
             )
             .env_clear()
-            .envs(&authorized.sandbox_launch.command.env);
+            .envs(&authorized.sandbox_launch.command.env)
+            .envs(&materialized.variables);
         let mut command = CommandWrap::from(command);
         #[cfg(unix)]
         command.wrap(ProcessGroup::leader());
@@ -318,6 +419,7 @@ impl ManagedLocalMcpClient {
                 return Err(LocalMcpClientError::StartupTimeout(tail));
             }
         };
+        materialized.zeroize_values();
         let tools = match tokio::time::timeout(discovery_timeout, service.list_all_tools()).await {
             Ok(Ok(tools)) => tools,
             Ok(Err(error)) => {
@@ -331,6 +433,7 @@ impl ManagedLocalMcpClient {
                 return Err(LocalMcpClientError::DiscoveryTimeout);
             }
         };
+        let credential_leases = materialized.receipts.clone();
         let receipt = build_runtime_receipt(
             authorized.prepared.launch,
             authorized.sandbox_launch.compiled.profile_digest.clone(),
@@ -339,12 +442,14 @@ impl ManagedLocalMcpClient {
                 .ok_or(LocalMcpClientError::MissingServerInfo)?
                 .as_ref(),
             tools,
+            credential_leases,
         )?;
         Ok(Self {
             service,
             receipt,
             stderr_tail,
             stderr_reader,
+            _materialized_environment: materialized,
         })
     }
 
@@ -424,6 +529,7 @@ fn build_runtime_receipt(
     enforced_sandbox_profile_digest: hyper_term_protocol::SandboxProfileDigest,
     server: &rmcp::model::ServerInfo,
     mut tools: Vec<rmcp::model::Tool>,
+    credential_leases: Vec<CredentialLeaseReceipt>,
 ) -> Result<LocalMcpServerRuntimeReceipt, LocalMcpClientError> {
     if server.server_info.name.is_empty()
         || server.server_info.name.len() > 256
@@ -499,6 +605,7 @@ fn build_runtime_receipt(
             enforced_sandbox_profile_digest: enforced_sandbox_profile_digest.as_str(),
             capabilities_digest: capabilities_digest.as_str(),
             catalog_digest: catalog_digest.as_str(),
+            credential_leases: &credential_leases,
         })?)
         .map_err(|error| LocalMcpClientError::Digest(error.to_string()))?;
     Ok(LocalMcpServerRuntimeReceipt {
@@ -514,6 +621,7 @@ fn build_runtime_receipt(
         runtime_identity_digest,
         tools: tool_receipts,
         per_call_isolation: false,
+        credential_leases,
     })
 }
 
@@ -564,6 +672,12 @@ struct NegotiatedMcpRuntimeIdentityInput<'a> {
     enforced_sandbox_profile_digest: &'a str,
     capabilities_digest: &'a str,
     catalog_digest: &'a str,
+    #[serde(skip_serializing_if = "slice_is_empty")]
+    credential_leases: &'a [CredentialLeaseReceipt],
+}
+
+fn slice_is_empty<T>(values: &[T]) -> bool {
+    values.is_empty()
 }
 
 fn bounded_json_sha256(
@@ -604,6 +718,15 @@ pub fn prepare_local_mcp_server(
         return Err(LocalMcpPlanError::UnsafeExecutionContext);
     }
 
+    let runtime_temp = config
+        .execution_context
+        .workspace
+        .runtime_temp
+        .canonicalize()
+        .map_err(|error| LocalMcpPlanError::Path {
+            label: "execution-context runtime temp",
+            message: error.to_string(),
+        })?;
     let executable = canonical_exact_file(&config.executable, "MCP executable")?;
     let actual_sha256 = sha256_file(&executable)?;
     if actual_sha256 != config.executable_sha256 {
@@ -689,6 +812,8 @@ pub fn prepare_local_mcp_server(
             .map(|(name, value)| (name, OsString::from(value)))
             .collect(),
         sandbox,
+        credential_requirements: config.execution_context.credential_bindings,
+        runtime_temp,
     })
 }
 
@@ -826,6 +951,8 @@ pub enum LocalMcpPlanError {
     WorkingDirectoryMismatch,
     #[error("local MCP sandbox is not a one-task, clear-environment profile")]
     UnsafeSandbox,
+    #[error("materialized local MCP credentials are invalid")]
+    InvalidMaterializedCredentials,
     #[error("local MCP has too many arguments")]
     TooManyArguments,
     #[error("local MCP argument is not UTF-8")]
@@ -862,6 +989,8 @@ pub enum LocalMcpClientError {
     MissingStderr,
     #[error("authorized local MCP sandbox launch is incomplete")]
     InvalidSandboxLaunch,
+    #[error("materialized local MCP credential collides with ordinary environment")]
+    CredentialCollision,
     #[error("local MCP initialization timed out; stderr: {0}")]
     StartupTimeout(String),
     #[error("local MCP initialization failed: {0}")]
@@ -1018,6 +1147,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn tool_operation(call: LocalMcpToolCall, state: OperationState) -> OperationRecord {
         OperationRecord {
             task_id: TaskId::new(),

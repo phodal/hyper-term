@@ -23,9 +23,10 @@ use crate::{
     AgentAvailableCommand, AgentClientError, AgentDriverEvent, AgentEffectAuthorization,
     AgentEffectProposal, AgentGoalStatus, AgentSessionCapabilities, AgentSessionConfigChoice,
     AgentSessionConfigKind, AgentSessionConfigOption, AgentSessionConfigValue, AgentThreadGoal,
-    DEFAULT_MAX_PENDING_DRIVER_OUTPUT_BYTES, DriverError, DriverEvent, DriverFraming, DriverKind,
-    DriverManifest, DriverProcess, DriverSpec, DriverState, ExternalRequestId,
-    StructuredAgentClient, StructuredAgentProtocol, process::BoundedDriverInbox, sha256_file,
+    DEFAULT_AGENT_MAX_RESIDENT_MEMORY_BYTES, DEFAULT_MAX_PENDING_DRIVER_OUTPUT_BYTES, DriverError,
+    DriverEvent, DriverFraming, DriverKind, DriverManifest, DriverProcess, DriverSpec, DriverState,
+    ExternalRequestId, StructuredAgentClient, StructuredAgentProtocol, process::BoundedDriverInbox,
+    sha256_file,
 };
 use codex_approval::{
     brokered_mcp_elicitation_response, codex_approval_result, normalize_effect,
@@ -257,6 +258,7 @@ impl CodexAppServerClient {
             framing: DriverFraming::JsonLines,
             max_frame_bytes: CODEX_FRAME_BYTES,
             max_pending_output_bytes: DEFAULT_MAX_PENDING_DRIVER_OUTPUT_BYTES,
+            max_resident_memory_bytes: Some(DEFAULT_AGENT_MAX_RESIDENT_MEMORY_BYTES),
         }) {
             Ok(process) => process,
             Err(error) => {
@@ -1338,6 +1340,7 @@ pub enum CodexAdapterError {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "macos")]
     use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;

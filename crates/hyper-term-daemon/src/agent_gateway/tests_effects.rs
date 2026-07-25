@@ -58,7 +58,8 @@
             codex_executable: Some(fake_codex),
             codex_auth_file: None,
             acp_providers: Vec::new(),
-            local_mcp_servers: Vec::new(),
+                local_mcp_servers: Vec::new(),
+                remote_mcp: None,
             mcp_executable: None,
             genui_runtime: Some(AgentGenUiRuntimeConfig {
                 deno_executable: deno,
@@ -420,6 +421,7 @@
                 implementation_version: "fixture-1".into(),
             }],
             local_mcp_servers: Vec::new(),
+            remote_mcp: None,
             mcp_executable: None,
             genui_runtime: None,
             workbench_assets: None,
@@ -577,6 +579,7 @@
             codex_auth_file: None,
             acp_providers: Vec::new(),
             local_mcp_servers: Vec::new(),
+            remote_mcp: None,
             mcp_executable: None,
             genui_runtime: None,
             workbench_assets: None,
@@ -731,6 +734,7 @@
             codex_auth_file: None,
             acp_providers: Vec::new(),
             local_mcp_servers: Vec::new(),
+            remote_mcp: None,
             mcp_executable: None,
             genui_runtime: None,
             workbench_assets: None,
@@ -852,7 +856,8 @@
                 codex_executable: None,
                 codex_auth_file: None,
                 acp_providers: Vec::new(),
-                local_mcp_servers: Vec::new(),
+            local_mcp_servers: Vec::new(),
+            remote_mcp: None,
                 mcp_executable: Some(mcp),
                 genui_runtime: Some(AgentGenUiRuntimeConfig {
                     deno_executable: deno,
@@ -868,6 +873,14 @@
                 control_socket: temporary.path().join("hyperd.sock"),
             }),
             local_mcp: Arc::new(LocalMcpRuntimeManager::new(daemon.clone(), Vec::new()).unwrap()),
+            remote_mcp: Arc::new(
+                RemoteMcpRuntimeManager::new(
+                    daemon.clone(),
+                    Vec::new(),
+                    CredentialBroker::default(),
+                )
+                .unwrap(),
+            ),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             session_bindings: Arc::new(AgentSessionBindingStore::open(&state_directory).unwrap()),
             preview_shell: None,
@@ -940,43 +953,63 @@
             .collect::<Vec<_>>();
         assert!(degraded_arguments.contains(&std::borrow::Cow::Borrowed("--enable-genui")));
         assert!(!degraded_arguments.contains(&std::borrow::Cow::Borrowed("--enable-deno-lsp")));
-        let mut degraded_client = crate::ControlClient::connect(
+        let mut degraded_client = crate::AgentCapabilityClient::connect(
             &degraded.capability_socket,
             Duration::from_secs(1),
         )
         .unwrap();
+        let lsp_arguments = serde_json::json!({
+            "method": "textDocument/documentSymbol",
+            "path": "src/main.ts"
+        });
+        let lsp_digest = sha256_bytes(
+            &hyper_term_protocol::canonical_mcp_json_bytes(&serde_json::json!({
+                "name": "hyper_term.lsp.query",
+                "arguments": lsp_arguments
+            }))
+            .unwrap(),
+        );
         assert!(matches!(
             degraded_client
                 .request(
-                    hyper_term_protocol::ControlRequest::ProposeBrokeredMcpTool {
-                        task_id: degraded_task,
+                    hyper_term_protocol::AgentCapabilityRequest::ProposeTool {
+                        connector_request_id:
+                            hyper_term_protocol::AgentCapabilityRequestId::Unsigned(1),
                         tool_name: "hyper_term.lsp.query".into(),
-                        arguments: serde_json::json!({
-                            "method": "textDocument/documentSymbol",
-                            "path": "src/main.ts"
-                        }),
+                        arguments: lsp_arguments,
+                        proposal_digest: lsp_digest,
                     },
                     Duration::from_secs(1),
                 )
                 .unwrap(),
-            hyper_term_protocol::ControlResponse::Error { code, .. }
-                if code == "authority_denied"
+            hyper_term_protocol::AgentCapabilityResponse::Error { code, .. }
+                if code == "invalid_request"
         ));
+        let genui_arguments = serde_json::json!({
+            "source": "export default function App(){ return <main>Ready</main>; }",
+            "entry": "/App.tsx"
+        });
+        let genui_digest = sha256_bytes(
+            &hyper_term_protocol::canonical_mcp_json_bytes(&serde_json::json!({
+                "name": "hyper_term.genui.compile",
+                "arguments": genui_arguments
+            }))
+            .unwrap(),
+        );
         assert!(matches!(
             degraded_client
                 .request(
-                    hyper_term_protocol::ControlRequest::ProposeBrokeredMcpTool {
-                        task_id: degraded_task,
+                    hyper_term_protocol::AgentCapabilityRequest::ProposeTool {
+                        connector_request_id:
+                            hyper_term_protocol::AgentCapabilityRequestId::Unsigned(2),
                         tool_name: "hyper_term.genui.compile".into(),
-                        arguments: serde_json::json!({
-                            "source": "export default function App(){ return <main>Ready</main>; }",
-                            "entry": "/App.tsx"
-                        }),
+                        arguments: genui_arguments,
+                        proposal_digest: genui_digest,
                     },
                     Duration::from_secs(1),
                 )
                 .unwrap(),
-            hyper_term_protocol::ControlResponse::OperationUpdated {
+            hyper_term_protocol::AgentCapabilityResponse::ProposalAccepted {
                 state: OperationState::WaitingHuman,
                 ..
             }
@@ -995,5 +1028,20 @@
         assert_eq!(
             agent_start_error_response(StartError::Capacity).status(),
             StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_start_reports_the_exact_missing_containment_capability() {
+        let response = agent_start_error_response(StartError::Containment(
+            hyper_term_sandbox::NativeSandboxProviderStatus::ProxyOnlyUnsupported,
+        ));
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .expect("bounded error body");
+        assert_eq!(
+            body.as_ref(),
+            b"The native Agent sandbox cannot enforce managed proxy-only networking"
         );
     }

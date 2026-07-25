@@ -9,7 +9,7 @@ use hyper_term_protocol::{
     SandboxPlatformPolicy, SandboxProcessPolicy, SandboxProfile, SandboxResourceLimits,
     TerminalCommand,
 };
-use hyper_term_sandbox::MacOsSeatbeltLauncher;
+use hyper_term_sandbox::{NativeSandboxLauncher, native_runtime_read_paths};
 use uuid::Uuid;
 
 use crate::DriverError;
@@ -90,10 +90,10 @@ pub(crate) fn agent_task_sandbox_profile(
     read_paths: impl IntoIterator<Item = PathBuf>,
     write_paths: impl IntoIterator<Item = PathBuf>,
 ) -> Result<SandboxProfile, DriverError> {
-    let mut rules = ["/System", "/usr", "/bin", "/sbin", "/Library"]
+    let mut rules = native_runtime_read_paths()
         .into_iter()
         .map(|path| SandboxPathRule {
-            path: PathBuf::from(path),
+            path,
             access: SandboxPathAccess::Read,
         })
         .collect::<Vec<_>>();
@@ -155,7 +155,7 @@ pub(crate) fn compile_agent_task_sandbox_from_profile(
         cwd: Some(working_directory.to_path_buf()),
         env: utf8_environment(command_environment)?,
     };
-    MacOsSeatbeltLauncher
+    NativeSandboxLauncher
         .compile(&SandboxCompileRequest {
             operation_id: OperationId::from_uuid(driver_id),
             operation_revision: 1,

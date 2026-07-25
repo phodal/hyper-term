@@ -114,6 +114,10 @@ cp "$smoke_lima_fixture" "$smoke_lima"
 chmod 700 "$smoke_lima"
 printf 'local pinned smoke image' > "$smoke_lima_image"
 smoke_lima_image_sha256=$(shasum -a 256 "$smoke_lima_image" | awk '{print $1}')
+smoke_remote_mcp_config="$smoke_root/remote-mcp.json"
+smoke_remote_keychain_service="dev.hyper-term.smoke.remote-mcp.$$.missing"
+printf '%s\n' "{\"version\":1,\"servers\":[{\"server_id\":\"docs\",\"endpoint\":\"https://mcp.example.test/rpc\",\"oauth_resource\":\"https://mcp.example.test\",\"auth_audience\":\"mcp.example.test\",\"requested_scopes\":[\"tools.call\"],\"credential\":{\"secret_id\":\"docs-token\",\"macos_keychain\":{\"service\":\"$smoke_remote_keychain_service\",\"account\":\"docs\"}},\"budget\":{\"tool_calls\":8,\"output_bytes\":1048576,\"wall_time_ms\":60000}}]}" > "$smoke_remote_mcp_config"
+chmod 600 "$smoke_remote_mcp_config"
 
 smoke_start_supervisor() {
   (
@@ -134,7 +138,8 @@ smoke_start_supervisor() {
       --claude "$smoke_terminal_acp" \
       --lima "$smoke_lima" \
       --lima-image "$smoke_lima_image" \
-      --lima-image-sha256 "$smoke_lima_image_sha256"
+      --lima-image-sha256 "$smoke_lima_image_sha256" \
+      --remote-mcp-config "$smoke_remote_mcp_config"
   ) >>"$smoke_log" 2>&1 &
   smoke_pid=$!
 }
@@ -420,6 +425,53 @@ PY
     'agent_session_rebound=true' \
     > "$smoke_restart_evidence"
 
+  native automate assert --timeout-ms 30000 \
+    'role=button name="Manage Remote MCP servers".*enabled=true'
+  smoke_remote_manage_id=$(smoke_widget_id 'role=button name="Manage Remote MCP servers".*enabled=true')
+  native automate widget-click hyper-term-canvas "$smoke_remote_manage_id"
+  native automate assert \
+    'name="Remote MCP servers"' \
+    'https://mcp\.example\.test/rpc' \
+    'Credential · macOS Keychain' \
+    'Scopes: tools\.call' \
+    'role=button name="Connect Remote MCP server docs".*enabled=true'
+  smoke_remote_connect_id=$(smoke_widget_id 'role=button name="Connect Remote MCP server docs".*enabled=true')
+  native automate widget-click hyper-term-canvas "$smoke_remote_connect_id"
+  native automate assert --timeout-ms 30000 \
+    'Remote MCP connection' \
+    'Reviewed remote boundary.*no redirects or retries' \
+    'role=button name="Reject".*enabled=true' \
+    'role=button name="Allow once".*enabled=true'
+  smoke_remote_reject_id=$(smoke_stable_latest_widget_id 'role=button name="Reject".*enabled=true')
+  native automate widget-action hyper-term-canvas "$smoke_remote_reject_id" press
+  native automate assert --timeout-ms 30000 \
+    'Request rejected' \
+    'role=button name="Connect Remote MCP server docs".*enabled=true'
+  native automate assert --absent \
+    "$smoke_remote_keychain_service" \
+    'error event=' \
+    'dispatch_errors=[1-9]'
+  smoke_remote_connect_id=$(smoke_widget_id 'role=button name="Connect Remote MCP server docs".*enabled=true')
+  native automate widget-click hyper-term-canvas "$smoke_remote_connect_id"
+  native automate assert --timeout-ms 30000 \
+    'Remote MCP connection' \
+    'role=button name="Allow once".*enabled=true'
+  smoke_remote_allow_id=$(smoke_stable_latest_widget_id 'role=button name="Allow once".*enabled=true')
+  native automate widget-action hyper-term-canvas "$smoke_remote_allow_id" press
+  native automate assert --timeout-ms 30000 \
+    'Credential unavailable · add the reviewed item to macOS Keychain, then retry' \
+    'role=button name="Connect Remote MCP server docs".*enabled=true'
+  native automate assert --absent \
+    "$smoke_remote_keychain_service" \
+    'error event=' \
+    'dispatch_errors=[1-9]'
+  native automate screenshot hyper-term-canvas
+  smoke_keychain_screenshot=.zig-cache/native-sdk-automation/screenshot-hyper-term-keychain.png
+  cp "$smoke_screenshot" "$smoke_keychain_screenshot"
+  smoke_remote_collapse_id=$(smoke_widget_id 'role=button name="Collapse Remote MCP servers".*enabled=true')
+  native automate widget-click hyper-term-canvas "$smoke_remote_collapse_id"
+  native automate assert --absent 'name="Remote MCP servers"'
+
   smoke_composer_id=$(smoke_widget_id 'role=textbox name="Agent prompt".*enabled=true')
   native automate widget-action hyper-term-canvas "$smoke_composer_id" set-text '/goal Ship the compact Agent UI'
   smoke_send_id=$(smoke_widget_id 'role=button name="Send prompt".*enabled=true')
@@ -633,7 +685,8 @@ PY
   smoke_reject_id=$(smoke_stable_latest_widget_id 'role=button name="Reject".*enabled=true')
   native automate widget-action hyper-term-canvas "$smoke_reject_id" press
   native automate assert --timeout-ms 30000 \
-    'Request rejected' \
+    'Permission review needs attention' \
+    'The user rejected this exact operation' \
     'name="Agent failure recovery"' \
     'The original prompt is restored\. Restart the provider, then retry this same turn\.' \
     "role=textbox name=\"Agent prompt\".*enabled=true.*text=\"$smoke_retry_prompt\"" \
@@ -933,6 +986,9 @@ if [[ -n "$smoke_artifact_dir" ]]; then
   cp \
     "$smoke_root/.zig-cache/native-sdk-automation/screenshot-hyper-term-genui.png" \
     "$smoke_artifact_dir/screenshot-hyper-term-genui.png"
+  cp \
+    "$smoke_root/.zig-cache/native-sdk-automation/screenshot-hyper-term-keychain.png" \
+    "$smoke_artifact_dir/screenshot-hyper-term-keychain.png"
   cp \
     "$smoke_root/.zig-cache/native-sdk-automation/renderer-restart.txt" \
     "$smoke_artifact_dir/renderer-restart.txt"

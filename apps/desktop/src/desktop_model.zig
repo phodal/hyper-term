@@ -8,6 +8,7 @@ const native_sdk = @import("native_sdk");
 const agent_capabilities = @import("agent_capabilities.zig");
 const agent_block_view = @import("agent_block_view.zig");
 const agent_provider = @import("agent_provider.zig");
+const agent_remote_mcp = @import("agent_remote_mcp.zig");
 
 const canvas = native_sdk.canvas;
 
@@ -67,6 +68,7 @@ pub const AgentBlockView = agent_block_view.BlockView;
 
 pub const AgentProvider = agent_provider.Provider;
 pub const AgentProviderReadiness = agent_provider.Readiness;
+pub const AgentProviderContainment = agent_provider.Containment;
 
 pub const AgentConnection = enum {
     unavailable,
@@ -530,6 +532,9 @@ pub const Model = struct {
     provider_missing_agent_providers: u8 = 0,
     provider_probe_failed_agent_providers: u8 = 0,
     contained_agent_providers: u8 = 0,
+    containment_backend_unavailable_agent_providers: u8 = 0,
+    containment_proxy_unsupported_agent_providers: u8 = 0,
+    containment_platform_unsupported_agent_providers: u8 = 0,
     provider_login: agent_provider.LoginGuide = .{},
     terminal_base_url_storage: [terminal_url_capacity]u8 = [_]u8{0} ** terminal_url_capacity,
     terminal_base_url_len: usize = 0,
@@ -572,6 +577,7 @@ pub const Model = struct {
     agent_execution_context_expanded: bool = false,
     agent_execution_context_summary_storage: [max_agent_context_summary_bytes]u8 = [_]u8{0} ** max_agent_context_summary_bytes,
     agent_execution_context_summary_len: usize = 0,
+    agent_remote_mcp: agent_remote_mcp.State = .{},
     agent_document_revision: u64 = 0,
     agent_stream_sequence: u64 = 0,
     agent_turn_status: AgentTurnStatus = .idle,
@@ -648,6 +654,9 @@ pub const Model = struct {
         "provider_missing_agent_providers",
         "provider_probe_failed_agent_providers",
         "contained_agent_providers",
+        "containment_backend_unavailable_agent_providers",
+        "containment_proxy_unsupported_agent_providers",
+        "containment_platform_unsupported_agent_providers",
         "provider_login",
         "terminal_base_url_storage",
         "terminal_base_url_len",
@@ -691,6 +700,11 @@ pub const Model = struct {
         "agent_execution_context_session_id",
         "agent_execution_context_summary_storage",
         "agent_execution_context_summary_len",
+        "agent_remote_mcp",
+        "agentRemoteMcpServers",
+        "hasAgentRemoteMcpError",
+        "agentRemoteMcpError",
+        "agentRemoteMcpRefreshDisabled",
         "agent_document_revision",
         "agent_stream_sequence",
         "agent_turn_status",
@@ -875,11 +889,22 @@ pub const Model = struct {
 
     pub fn agentProviderReady(model: *const Model, provider: AgentProvider) bool {
         const bit = providerBit(provider);
-        return (model.authenticated_agent_providers | model.session_auth_agent_providers) & bit != 0;
+        return (model.authenticated_agent_providers | model.session_auth_agent_providers) &
+            model.contained_agent_providers & bit != 0;
+    }
+
+    pub fn agentProviderContainment(model: *const Model, provider: AgentProvider) AgentProviderContainment {
+        const bit = providerBit(provider);
+        if (model.contained_agent_providers & bit != 0) return .ready;
+        if (model.containment_backend_unavailable_agent_providers & bit != 0) return .backend_unavailable;
+        if (model.containment_proxy_unsupported_agent_providers & bit != 0) return .proxy_only_unsupported;
+        return .platform_unsupported;
     }
 
     pub fn agentProviderReadiness(model: *const Model, provider: AgentProvider) AgentProviderReadiness {
         const bit = providerBit(provider);
+        if (model.available_agent_providers & bit == 0) return .unavailable;
+        if (model.agentProviderContainment(provider) != .ready) return .sandbox_unavailable;
         if (model.authenticated_agent_providers & bit != 0) return .authenticated;
         if (model.session_auth_agent_providers & bit != 0) return .available;
         if (model.login_required_agent_providers & bit != 0) return .login_required;
@@ -918,6 +943,12 @@ pub const Model = struct {
         const session = model.activeSession();
         if (session.mode == .agent and !model.agentProviderReady(session.agent_provider)) {
             return switch (model.agentProviderReadiness(session.agent_provider)) {
+                .sandbox_unavailable => switch (model.agentProviderContainment(session.agent_provider)) {
+                    .backend_unavailable => "Agent sandbox backend unavailable · no command executed",
+                    .proxy_only_unsupported => "Agent managed-network sandbox unavailable · no command executed",
+                    .platform_unsupported => "No qualified Agent sandbox for this platform · no command executed",
+                    .ready => unreachable,
+                },
                 .login_required => "Provider sign-in required · no command executed",
                 .provider_missing => "Provider executable missing · no command executed",
                 .probe_failed => "Provider readiness check failed · no command executed",
@@ -1279,13 +1310,49 @@ pub const Model = struct {
             model.agent_execution_context_count > 0;
     }
 
+    pub fn hasAgentRemoteMcp(model: *const Model) bool {
+        return model.activeSession().mode == .agent and
+            model.activeSession().agent_connection == .ready and
+            model.agent_remote_mcp.session_id == model.active_session_id and
+            model.agent_remote_mcp.loaded and
+            (model.agent_remote_mcp.server_count > 0 or model.agent_remote_mcp.error_len > 0);
+    }
+
+    pub fn agentRemoteMcpSummary(model: *const Model, arena: std.mem.Allocator) []const u8 {
+        return model.agent_remote_mcp.summary(arena);
+    }
+
+    pub fn agentRemoteMcpPanelOpen(model: *const Model) bool {
+        return model.hasAgentRemoteMcp() and model.agent_remote_mcp.panel_open;
+    }
+
+    pub fn agentRemoteMcpServers(model: *const Model) []const agent_remote_mcp.ServerView {
+        return model.agent_remote_mcp.visibleServers();
+    }
+
+    pub fn hasAgentRemoteMcpError(model: *const Model) bool {
+        return model.agent_remote_mcp.error_len > 0;
+    }
+
+    pub fn agentRemoteMcpError(model: *const Model) []const u8 {
+        return model.agent_remote_mcp.errorMessage();
+    }
+
+    pub fn agentRemoteMcpRefreshDisabled(model: *const Model) bool {
+        return model.agent_remote_mcp.status_in_flight or
+            model.agent_remote_mcp.connect_request_in_flight or
+            model.agent_remote_mcp.hasPendingConnect();
+    }
+
     pub fn hasAgentThreadToolbar(model: *const Model) bool {
         return model.agentSearchOpen() or model.hasAgentThreadActions();
     }
 
     pub fn hasAgentThreadActions(model: *const Model) bool {
         return model.hasAgentRestoredHistory() or
-            model.hasAgentExecutionContext() or model.hasAgentArtifactStatus();
+            model.hasAgentExecutionContext() or
+            model.hasAgentRemoteMcp() or
+            model.hasAgentArtifactStatus();
     }
 
     pub fn agentSearchOpen(model: *const Model) bool {

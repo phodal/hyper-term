@@ -24,9 +24,13 @@ const DRIVER_EVENT_CAPACITY: usize = 256;
 const STDERR_TAIL_BYTES: usize = 64 * 1024;
 const EXIT_AFTER_STDOUT_GRACE: Duration = Duration::from_millis(200);
 const EFFECT_TIMEOUT_GRACE: Duration = Duration::from_millis(100);
+const MEMORY_SAMPLE_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_SANDBOX_ARGUMENT_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_MAX_PENDING_DRIVER_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PENDING_DRIVER_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+pub const DEFAULT_DENO_MAX_RESIDENT_MEMORY_BYTES: u64 = 1024 * 1024 * 1024;
+pub const DEFAULT_AGENT_MAX_RESIDENT_MEMORY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_DRIVER_RESIDENT_MEMORY_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -84,6 +88,10 @@ pub struct DriverSpec {
     /// Maximum decoded payload bytes retained in the supervisor event queue.
     /// The budget is released only when the consumer receives an event.
     pub max_pending_output_bytes: usize,
+    /// Maximum observed resident bytes for the supervised process. Rust polls
+    /// the operating-system process accounting and terminates the complete
+    /// process group when the budget is crossed.
+    pub max_resident_memory_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -235,8 +243,14 @@ impl DriverProcess {
             spec.framing,
             spec.max_frame_bytes,
             spec.max_pending_output_bytes,
-            event_tx,
+            event_tx.clone(),
         ) {
+            let _ = terminate_process(&shared, Duration::from_millis(100));
+            return Err(error);
+        }
+        if let Some(maximum) = spec.max_resident_memory_bytes
+            && let Err(error) = spawn_memory_monitor(Arc::clone(&shared), maximum, event_tx)
+        {
             let _ = terminate_process(&shared, Duration::from_millis(100));
             return Err(error);
         }
@@ -415,6 +429,14 @@ fn resolve_launch(
             if launcher != expected {
                 return Err(DriverError::InvalidContainment(
                     "macOS sandbox plan does not use the pinned Seatbelt launcher".into(),
+                ));
+            }
+        }
+        SandboxBackendKind::LinuxBubblewrap => {
+            let expected = PathBuf::from("/usr/bin/bwrap").canonicalize()?;
+            if launcher != expected {
+                return Err(DriverError::InvalidContainment(
+                    "Linux sandbox plan does not use the pinned bubblewrap launcher".into(),
                 ));
             }
         }
@@ -635,6 +657,209 @@ fn spawn_stderr_reader(
     Ok(())
 }
 
+fn spawn_memory_monitor(
+    shared: Arc<DriverShared>,
+    maximum: u64,
+    events: Sender<QueuedDriverEvent>,
+) -> Result<(), DriverError> {
+    thread::Builder::new()
+        .name("hyper-driver-memory".into())
+        .spawn(move || {
+            loop {
+                thread::sleep(MEMORY_SAMPLE_INTERVAL);
+                if shared.exit_reported.load(Ordering::Acquire) {
+                    return;
+                }
+                match try_wait(&shared) {
+                    Ok(Some(_)) => return,
+                    Err(error) => {
+                        let _ = send_driver_event(
+                            &events,
+                            DriverEvent::ProtocolError {
+                                message: format!(
+                                    "driver resident-memory accounting failed: {error}"
+                                ),
+                            },
+                        );
+                        finish_after_output_closed(&shared, &events, true);
+                        return;
+                    }
+                    Ok(None) => {}
+                }
+                match process_group_resident_memory_bytes(shared.process_group_id) {
+                    Ok(Some(resident)) if resident > maximum => {
+                        let _ = send_driver_event(
+                            &events,
+                            DriverEvent::ProtocolError {
+                                message: DriverError::ResidentMemoryBudgetExceeded {
+                                    resident,
+                                    maximum,
+                                }
+                                .to_string(),
+                            },
+                        );
+                        finish_after_output_closed(&shared, &events, true);
+                        return;
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => return,
+                    Err(error) => {
+                        if try_wait(&shared).ok().flatten().is_some() {
+                            return;
+                        }
+                        let _ = send_driver_event(
+                            &events,
+                            DriverEvent::ProtocolError {
+                                message: format!(
+                                    "driver resident-memory accounting failed: {error}"
+                                ),
+                            },
+                        );
+                        finish_after_output_closed(&shared, &events, true);
+                        return;
+                    }
+                }
+            }
+        })?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn process_resident_memory_bytes(process_id: u32) -> Result<Option<u64>, DriverError> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::zeroed();
+    // SAFETY: `info` points to writable storage of the exact structure and
+    // size requested by PROC_PIDTASKINFO. The PID belongs to our Child.
+    let read = unsafe {
+        libc::proc_pidinfo(
+            process_id as i32,
+            libc::PROC_PIDTASKINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            std::mem::size_of::<libc::proc_taskinfo>() as i32,
+        )
+    };
+    if read == 0 {
+        let error = std::io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::ESRCH) => Ok(None),
+            _ => Err(error.into()),
+        };
+    }
+    if read as usize != std::mem::size_of::<libc::proc_taskinfo>() {
+        return Err(DriverError::ResidentMemoryAccountingUnavailable);
+    }
+    // SAFETY: proc_pidinfo returned the complete structure size.
+    Ok(Some(unsafe { info.assume_init() }.pti_resident_size))
+}
+
+#[cfg(target_os = "macos")]
+fn process_group_resident_memory_bytes(process_group_id: u32) -> Result<Option<u64>, DriverError> {
+    // SAFETY: a null buffer with size zero asks libproc for the required byte
+    // count and does not dereference memory.
+    let required =
+        unsafe { libc::proc_listpgrppids(process_group_id as i32, std::ptr::null_mut(), 0) };
+    if required <= 0 {
+        return Ok(None);
+    }
+    let pid_count = required as usize;
+    if pid_count > 4_096 {
+        return Err(DriverError::ResidentMemoryAccountingUnavailable);
+    }
+    let mut process_ids = vec![0 as libc::pid_t; pid_count];
+    // SAFETY: the buffer contains `pid_count` writable pid_t slots and the
+    // supplied byte length exactly matches its allocation.
+    let read = unsafe {
+        libc::proc_listpgrppids(
+            process_group_id as i32,
+            process_ids.as_mut_ptr().cast(),
+            std::mem::size_of_val(process_ids.as_slice()) as i32,
+        )
+    };
+    if read <= 0 {
+        return Ok(None);
+    }
+    let populated = (read as usize).min(process_ids.len());
+    let mut total = 0_u64;
+    let mut observed = false;
+    for process_id in process_ids.into_iter().take(populated) {
+        if process_id <= 0 {
+            continue;
+        }
+        if let Some(resident) = process_resident_memory_bytes(process_id as u32)? {
+            observed = true;
+            total = total.saturating_add(resident);
+        }
+    }
+    Ok(observed.then_some(total))
+}
+
+#[cfg(target_os = "linux")]
+fn process_resident_memory_bytes(process_id: u32) -> Result<Option<u64>, DriverError> {
+    let path = PathBuf::from(format!("/proc/{process_id}/statm"));
+    let statm = match std::fs::read_to_string(path) {
+        Ok(value) => value,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let resident_pages = statm
+        .split_ascii_whitespace()
+        .nth(1)
+        .ok_or(DriverError::ResidentMemoryAccountingUnavailable)?
+        .parse::<u64>()
+        .map_err(|_| DriverError::ResidentMemoryAccountingUnavailable)?;
+    // SAFETY: sysconf has no pointer arguments and only queries the page size.
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if page_size <= 0 {
+        return Err(DriverError::ResidentMemoryAccountingUnavailable);
+    }
+    Ok(Some(resident_pages.saturating_mul(page_size as u64)))
+}
+
+#[cfg(target_os = "linux")]
+fn process_group_resident_memory_bytes(process_group_id: u32) -> Result<Option<u64>, DriverError> {
+    let mut total = 0_u64;
+    let mut observed = false;
+    for entry in std::fs::read_dir("/proc")? {
+        let entry = entry?;
+        let Some(process_id) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let stat = match std::fs::read_to_string(entry.path().join("stat")) {
+            Ok(value) => value,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let Some(after_name) = stat.rsplit_once(')').map(|(_, suffix)| suffix) else {
+            return Err(DriverError::ResidentMemoryAccountingUnavailable);
+        };
+        let Some(group) = after_name
+            .split_ascii_whitespace()
+            .nth(2)
+            .and_then(|value| value.parse::<u32>().ok())
+        else {
+            return Err(DriverError::ResidentMemoryAccountingUnavailable);
+        };
+        if group != process_group_id {
+            continue;
+        }
+        if let Some(resident) = process_resident_memory_bytes(process_id)? {
+            observed = true;
+            total = total.saturating_add(resident);
+        }
+    }
+    Ok(observed.then_some(total))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn process_group_resident_memory_bytes(_process_group_id: u32) -> Result<Option<u64>, DriverError> {
+    Err(DriverError::ResidentMemoryAccountingUnavailable)
+}
+
 fn finish_after_output_closed(
     shared: &Arc<DriverShared>,
     events: &Sender<QueuedDriverEvent>,
@@ -807,6 +1032,14 @@ fn validate_spec(spec: &DriverSpec) -> Result<(), DriverError> {
             "pending output budget must be between 1 and {MAX_PENDING_DRIVER_OUTPUT_BYTES} bytes"
         )));
     }
+    if spec
+        .max_resident_memory_bytes
+        .is_some_and(|maximum| maximum == 0 || maximum > MAX_DRIVER_RESIDENT_MEMORY_BYTES)
+    {
+        return Err(DriverError::InvalidSpec(format!(
+            "resident memory budget must be between 1 and {MAX_DRIVER_RESIDENT_MEMORY_BYTES} bytes"
+        )));
+    }
     if spec.arguments.len() > 128
         || spec
             .arguments
@@ -893,6 +1126,10 @@ pub enum DriverError {
     FrameTooLarge { size: usize, maximum: usize },
     #[error("driver pending output is {pending} bytes; maximum is {maximum}")]
     PendingOutputBudgetExceeded { pending: usize, maximum: usize },
+    #[error("driver resident memory is {resident} bytes; maximum is {maximum}")]
+    ResidentMemoryBudgetExceeded { resident: u64, maximum: u64 },
+    #[error("driver resident-memory accounting is unavailable")]
+    ResidentMemoryAccountingUnavailable,
     #[error("invalid driver specification: {0}")]
     InvalidSpec(String),
     #[error("executable digest mismatch: expected {expected}, got {actual}")]
@@ -947,6 +1184,7 @@ mod tests {
             framing: DriverFraming::JsonLines,
             max_frame_bytes: 1024,
             max_pending_output_bytes: DEFAULT_MAX_PENDING_DRIVER_OUTPUT_BYTES,
+            max_resident_memory_bytes: None,
         })
         .unwrap();
         assert_eq!(
@@ -981,6 +1219,7 @@ mod tests {
             framing: DriverFraming::ContentLength,
             max_frame_bytes: 1024,
             max_pending_output_bytes: DEFAULT_MAX_PENDING_DRIVER_OUTPUT_BYTES,
+            max_resident_memory_bytes: None,
         });
         assert!(matches!(
             result,
@@ -1002,6 +1241,7 @@ mod tests {
             framing: DriverFraming::JsonLines,
             max_frame_bytes: 1024,
             max_pending_output_bytes: DEFAULT_MAX_PENDING_DRIVER_OUTPUT_BYTES,
+            max_resident_memory_bytes: None,
         })
         .unwrap();
         process.mark_ready().unwrap();
@@ -1026,6 +1266,7 @@ mod tests {
             framing: DriverFraming::JsonLines,
             max_frame_bytes: 1024,
             max_pending_output_bytes: DEFAULT_MAX_PENDING_DRIVER_OUTPUT_BYTES,
+            max_resident_memory_bytes: None,
         })
         .unwrap();
         process.mark_ready().unwrap();
@@ -1038,6 +1279,67 @@ mod tests {
             })
         ));
         assert_eq!(process.state().unwrap(), DriverState::UnknownExecution);
+    }
+
+    #[test]
+    fn resident_memory_pressure_kills_only_the_driver_and_preserves_uncertainty() {
+        assert!(
+            process_group_resident_memory_bytes(unsafe { libc::getpgrp() } as u32)
+                .unwrap()
+                .is_some_and(|bytes| bytes > 0)
+        );
+        let temp = TempDir::new().unwrap();
+        let shell = PathBuf::from("/bin/sh").canonicalize().unwrap();
+        let process = DriverProcess::spawn(DriverSpec {
+            manifest: manifest(&shell, DriverKind::DenoGenUi),
+            executable: shell.clone(),
+            arguments: vec![OsString::from("-c"), OsString::from("sleep 30")],
+            working_directory: temp.path().canonicalize().unwrap(),
+            environment: BTreeMap::new(),
+            sandbox: None,
+            framing: DriverFraming::JsonLines,
+            max_frame_bytes: 1024,
+            max_pending_output_bytes: DEFAULT_MAX_PENDING_DRIVER_OUTPUT_BYTES,
+            max_resident_memory_bytes: Some(1),
+        })
+        .unwrap();
+        process.mark_ready().unwrap();
+        process.begin_effect().unwrap();
+
+        let DriverEvent::ProtocolError { message } =
+            process.recv_timeout(Duration::from_secs(2)).unwrap()
+        else {
+            panic!("memory pressure did not produce a protocol error")
+        };
+        assert!(message.contains("resident memory"));
+        assert!(matches!(
+            process.recv_timeout(Duration::from_secs(2)).unwrap(),
+            DriverEvent::Exited {
+                state: DriverState::UnknownExecution,
+                ..
+            }
+        ));
+
+        let healthy = DriverProcess::spawn(DriverSpec {
+            manifest: manifest(&shell, DriverKind::DenoGenUi),
+            executable: shell,
+            arguments: vec![
+                OsString::from("-c"),
+                OsString::from("printf '{\"kernel\":\"healthy\"}\\n'"),
+            ],
+            working_directory: temp.path().canonicalize().unwrap(),
+            environment: BTreeMap::new(),
+            sandbox: None,
+            framing: DriverFraming::JsonLines,
+            max_frame_bytes: 1024,
+            max_pending_output_bytes: DEFAULT_MAX_PENDING_DRIVER_OUTPUT_BYTES,
+            max_resident_memory_bytes: None,
+        })
+        .unwrap();
+        assert!(matches!(
+            healthy.recv_timeout(Duration::from_secs(1)).unwrap(),
+            DriverEvent::Message { payload, .. } if payload == serde_json::json!({"kernel": "healthy"})
+        ));
     }
 
     #[test]
@@ -1058,6 +1360,7 @@ mod tests {
             framing: DriverFraming::JsonLines,
             max_frame_bytes: 1024,
             max_pending_output_bytes: 1024,
+            max_resident_memory_bytes: None,
         })
         .unwrap();
         process.mark_ready().unwrap();
@@ -1122,6 +1425,7 @@ mod tests {
             framing: DriverFraming::JsonLines,
             max_frame_bytes: 1024,
             max_pending_output_bytes: DEFAULT_MAX_PENDING_DRIVER_OUTPUT_BYTES,
+            max_resident_memory_bytes: None,
         })
         .unwrap();
         let process_group_id = process.shared.process_group_id;
@@ -1161,6 +1465,7 @@ mod tests {
                 framing: DriverFraming::JsonLines,
                 max_frame_bytes: 1024,
                 max_pending_output_bytes: DEFAULT_MAX_PENDING_DRIVER_OUTPUT_BYTES,
+                max_resident_memory_bytes: None,
             })
             .unwrap();
             process.mark_ready().unwrap();
@@ -1204,6 +1509,7 @@ mod tests {
             framing: DriverFraming::JsonLines,
             max_frame_bytes: 1024,
             max_pending_output_bytes: DEFAULT_MAX_PENDING_DRIVER_OUTPUT_BYTES,
+            max_resident_memory_bytes: None,
         });
         assert!(matches!(
             result,

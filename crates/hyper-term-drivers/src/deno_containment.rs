@@ -8,7 +8,7 @@ use hyper_term_protocol::{
     SandboxLifetime, SandboxNetworkPolicy, SandboxPathAccess, SandboxPathRule,
     SandboxProcessPolicy, SandboxProfile, SandboxResourceLimits, TerminalCommand,
 };
-use hyper_term_sandbox::MacOsSeatbeltLauncher;
+use hyper_term_sandbox::{NativeSandboxLauncher, native_runtime_read_paths};
 use uuid::Uuid;
 
 use crate::DriverError;
@@ -36,10 +36,10 @@ pub(crate) fn compile_deno_task_sandbox(
             })
             .collect::<Result<BTreeMap<_, _>, _>>()?,
     };
-    let mut rules = ["/System", "/usr", "/bin", "/sbin", "/Library"]
+    let mut rules = native_runtime_read_paths()
         .into_iter()
         .map(|path| SandboxPathRule {
-            path: PathBuf::from(path),
+            path,
             access: SandboxPathAccess::Read,
         })
         .collect::<Vec<_>>();
@@ -72,7 +72,7 @@ pub(crate) fn compile_deno_task_sandbox(
         resources: SandboxResourceLimits::default(),
         lifetime: SandboxLifetime::OneTask,
     };
-    MacOsSeatbeltLauncher
+    NativeSandboxLauncher
         .compile(&SandboxCompileRequest {
             operation_id: OperationId::from_uuid(driver_id),
             operation_revision: 1,
@@ -106,9 +106,9 @@ mod tests {
 
     use super::*;
     use crate::{
-        DEFAULT_MAX_PENDING_DRIVER_OUTPUT_BYTES, DriverEvent, DriverFraming, DriverKind,
-        DriverManifest, DriverProcess, DriverSpec, DriverState, sandbox_permission_profile,
-        sha256_file,
+        DEFAULT_DENO_MAX_RESIDENT_MEMORY_BYTES, DEFAULT_MAX_PENDING_DRIVER_OUTPUT_BYTES,
+        DriverEvent, DriverFraming, DriverKind, DriverManifest, DriverProcess, DriverSpec,
+        DriverState, sandbox_permission_profile, sha256_file,
     };
 
     #[test]
@@ -187,6 +187,7 @@ console.log(JSON.stringify(result));"#,
             framing: DriverFraming::JsonLines,
             max_frame_bytes: 4096,
             max_pending_output_bytes: DEFAULT_MAX_PENDING_DRIVER_OUTPUT_BYTES,
+            max_resident_memory_bytes: Some(DEFAULT_DENO_MAX_RESIDENT_MEMORY_BYTES),
         })
         .unwrap();
         let DriverEvent::Message { payload, .. } =

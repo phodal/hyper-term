@@ -31,13 +31,18 @@ use serde::Deserialize;
 mod desktop_bundle;
 #[cfg(unix)]
 mod desktop_crash;
-
+mod desktop_options;
+#[cfg(unix)]
+mod desktop_remote_mcp;
 use desktop_bundle::{
     AssetManifestKind, load_bundled_acp_runtime, validate_bundled_relative_path,
     verify_asset_manifest, verify_bundled_deno,
 };
 #[cfg(unix)]
 use desktop_crash::write_renderer_crash_report;
+use desktop_options::{default_state_directory, required_path, required_value};
+#[cfg(unix)]
+use desktop_remote_mcp::load_desktop_remote_mcp;
 
 const DESKTOP_TERMINAL_ADDRESS: &str = "127.0.0.1:47437";
 const TERMINAL_URL_ENV: &str = "HYPER_TERM_TERMINAL_URL";
@@ -58,6 +63,7 @@ Options:\n  --ui PATH                 Native renderer executable\n  \
 --shell-cwd PATH          Initial directory for new shells\n  \
 --codex PATH              Codex executable for Agent sessions\n  \
 --codex-auth PATH         Private Codex auth.json for isolated Agent sessions\n  \
+--remote-mcp-config PATH Private host-owned remote MCP server configuration\n  \
 --codex-acp PATH          Codex ACP adapter executable\n  \
 --claude-agent-acp PATH   Claude Agent ACP adapter executable\n  \
 --claude PATH             Claude Code executable used by Claude ACP\n  \
@@ -165,6 +171,11 @@ fn run() -> Result<i32, String> {
         // authenticated yet. Readiness is re-probed at the session boundary,
         // so a login completed in a Terminal tab takes effect without restart.
         let acp_providers = resolved.acp_providers(&home)?;
+        let remote_mcp = load_desktop_remote_mcp(
+            resolved.remote_mcp_config.as_deref(),
+            &resolved.shell_cwd,
+            &resolved.state_directory,
+        )?;
         let agent_gateway_config = AgentGatewayConfig {
             bind: "127.0.0.1:0".parse().expect("agent loopback bind is valid"),
             token: agent_token.clone(),
@@ -176,6 +187,7 @@ fn run() -> Result<i32, String> {
             codex_auth_file: resolved.codex_auth.clone(),
             acp_providers,
             local_mcp_servers: Vec::new(),
+            remote_mcp,
             mcp_executable: resolved.mcp.clone(),
             genui_runtime: resolved
                 .genui_runtime
@@ -394,6 +406,7 @@ struct Options {
     shell_cwd: Option<PathBuf>,
     codex: Option<PathBuf>,
     codex_auth: Option<PathBuf>,
+    remote_mcp_config: Option<PathBuf>,
     codex_acp: Option<PathBuf>,
     claude_agent_acp: Option<PathBuf>,
     claude: Option<PathBuf>,
@@ -436,6 +449,10 @@ impl Options {
                 Some("--codex") => options.codex = Some(required_path(&mut arguments, "--codex")?),
                 Some("--codex-auth") => {
                     options.codex_auth = Some(required_path(&mut arguments, "--codex-auth")?);
+                }
+                Some("--remote-mcp-config") => {
+                    options.remote_mcp_config =
+                        Some(required_path(&mut arguments, "--remote-mcp-config")?);
                 }
                 Some("--codex-acp") => {
                     options.codex_acp = Some(required_path(&mut arguments, "--codex-acp")?);
@@ -581,6 +598,15 @@ impl Options {
         });
         let tier2 = resolve_tier2(lima, lima_image, lima_image_sha256)?;
         let codex_auth_explicit = self.codex_auth.is_some();
+        let remote_mcp_config = self.remote_mcp_config.map(|path| {
+            if path.is_absolute() {
+                path
+            } else {
+                std::env::current_dir()
+                    .unwrap_or_else(|_| PathBuf::from("."))
+                    .join(path)
+            }
+        });
         Ok(ResolvedOptions {
             ui: self
                 .ui
@@ -602,6 +628,7 @@ impl Options {
                 .codex_auth
                 .or_else(|| Some(home.join(".codex/auth.json"))),
             codex_auth_explicit,
+            remote_mcp_config,
             codex_acp,
             claude_agent_acp,
             claude,
@@ -627,6 +654,7 @@ struct ResolvedOptions {
     codex: Option<PathBuf>,
     codex_auth: Option<PathBuf>,
     codex_auth_explicit: bool,
+    remote_mcp_config: Option<PathBuf>,
     codex_acp: Option<ResolvedAcpAdapter>,
     claude_agent_acp: Option<ResolvedAcpAdapter>,
     claude: Option<PathBuf>,
@@ -764,6 +792,14 @@ impl ResolvedOptions {
             return Err(format!(
                 "Codex auth file is unavailable: {}",
                 codex_auth.display()
+            ));
+        }
+        if let Some(remote_mcp_config) = &self.remote_mcp_config
+            && (!remote_mcp_config.is_absolute() || !remote_mcp_config.is_file())
+        {
+            return Err(format!(
+                "remote MCP config file is unavailable: {}",
+                remote_mcp_config.display()
             ));
         }
         if let Some(codex_acp) = &self.codex_acp {
@@ -961,35 +997,6 @@ fn desktop_user_name(home: &Path) -> OsString {
         .or_else(|| std::env::var_os("LOGNAME"))
         .or_else(|| home.file_name().map(OsStr::to_owned))
         .unwrap_or_else(|| "hyper-term".into())
-}
-
-fn required_path(
-    arguments: &mut impl Iterator<Item = OsString>,
-    option: &str,
-) -> Result<PathBuf, String> {
-    arguments
-        .next()
-        .map(PathBuf::from)
-        .ok_or_else(|| format!("{option} requires a path"))
-}
-
-fn required_value(
-    arguments: &mut impl Iterator<Item = OsString>,
-    option: &str,
-) -> Result<String, String> {
-    arguments
-        .next()
-        .ok_or_else(|| format!("{option} requires a value"))?
-        .into_string()
-        .map_err(|_| format!("{option} requires a valid UTF-8 value"))
-}
-
-fn default_state_directory(home: &Path) -> PathBuf {
-    if cfg!(target_os = "macos") {
-        home.join("Library/Application Support/Hyper Term")
-    } else {
-        home.join(".local/state/hyper-term")
-    }
 }
 
 fn desktop_token() -> String {
@@ -1211,6 +1218,8 @@ mod tests {
             "/tmp/codex".into(),
             "--codex-auth".into(),
             "/tmp/auth.json".into(),
+            "--remote-mcp-config".into(),
+            "/tmp/remote-mcp.json".into(),
             "--codex-acp".into(),
             "/tmp/codex-acp".into(),
             "--claude-agent-acp".into(),
@@ -1253,6 +1262,10 @@ mod tests {
         assert_eq!(options.shell_cwd, Some(PathBuf::from("/tmp")));
         assert_eq!(options.codex, Some(PathBuf::from("/tmp/codex")));
         assert_eq!(options.codex_auth, Some(PathBuf::from("/tmp/auth.json")));
+        assert_eq!(
+            options.remote_mcp_config,
+            Some(PathBuf::from("/tmp/remote-mcp.json"))
+        );
         assert_eq!(options.codex_acp, Some(PathBuf::from("/tmp/codex-acp")));
         assert_eq!(
             options.claude_agent_acp,
@@ -1282,6 +1295,7 @@ mod tests {
         );
         assert!(DESKTOP_HELP.contains("--workbench-assets PATH"));
         assert!(DESKTOP_HELP.contains("--bug-capsule PATH"));
+        assert!(DESKTOP_HELP.contains("--remote-mcp-config PATH"));
         assert!(DESKTOP_HELP.contains("--lima-image-sha256 HEX"));
         assert!(DESKTOP_HELP.contains("--verify-bundle"));
     }
@@ -1655,6 +1669,7 @@ exit 75
             codex: Some(codex.clone()),
             codex_auth: None,
             codex_auth_explicit: false,
+            remote_mcp_config: None,
             codex_acp: Some(ResolvedAcpAdapter::installed(
                 "/opt/homebrew/bin/codex-acp".into(),
             )),

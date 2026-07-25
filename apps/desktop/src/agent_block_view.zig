@@ -164,12 +164,18 @@ pub const BlockView = struct {
 
     pub fn canAllowOnce(block: *const BlockView) bool {
         return block.isApprovalPending() and block.allow_once_available and block.approval_detail_valid and
-            (block.isBrokeredMcpReview() or block.isWorkspaceReview() or block.isTier2TerminalReview());
+            (block.isBrokeredMcpReview() or block.isRemoteMcpReview() or block.isWorkspaceReview() or block.isTier2TerminalReview());
     }
 
     pub fn isBrokeredMcpReview(block: *const BlockView) bool {
         return block.risk == .read_only and
             std.mem.eql(u8, block.operationKindLabel(), "MCP tool");
+    }
+
+    pub fn isRemoteMcpReview(block: *const BlockView) bool {
+        return block.risk == .external_effect and
+            (std.mem.eql(u8, block.operationKindLabel(), "Remote MCP connection") or
+                std.mem.eql(u8, block.operationKindLabel(), "Remote MCP tool"));
     }
 
     pub fn isWorkspaceReview(block: *const BlockView) bool {
@@ -185,6 +191,7 @@ pub const BlockView = struct {
     pub fn approvalBoundaryLabel(block: *const BlockView) []const u8 {
         if (block.isWorkspaceReview()) return "Rust-verified Diff · durable apply";
         if (block.isBrokeredMcpReview()) return "Brokered read-only tool · receipt recorded";
+        if (block.isRemoteMcpReview()) return "Reviewed remote boundary · no redirects or retries";
         if (block.isTier2TerminalReview()) return "Isolated Tier 2 command · no ordinary PTY access";
         return "Allow unavailable until Rust can enforce this effect.";
     }

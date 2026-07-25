@@ -133,7 +133,8 @@ pub fn DesktopView(
                 });
             const content = if (model.activeAgentApproval() == null and
                 model.agent_tier2_result_count == 0 and
-                !model.agent_plan_visible and !model.agent_goal_visible)
+                !model.agent_plan_visible and !model.agent_goal_visible and
+                !model.agentRemoteMcpPanelOpen())
                 transcript
             else
                 ui.column(.{ .grow = 1 }, .{
@@ -170,6 +171,69 @@ pub fn DesktopView(
                     agentGoalNode(ui, model)
                 else
                     ui.el(.stack, .{}, .{}),
+                if (model.agentRemoteMcpPanelOpen())
+                    agentRemoteMcpNode(ui, model)
+                else
+                    ui.el(.stack, .{}, .{}),
+            });
+        }
+
+        fn agentRemoteMcpNode(ui: *Ui, model: *const Model) Ui.Node {
+            const summary = model.agentRemoteMcpSummary(ui.arena);
+            const servers = model.agentRemoteMcpServers();
+            const rows = ui.arena.alloc(Ui.Node, servers.len) catch {
+                ui.failed = true;
+                return ui.column(.{}, .{});
+            };
+            for (servers, rows) |*server, *row| {
+                row.* = agentRemoteMcpServerNode(ui, server);
+                row.key = .{ .int = server.index };
+            }
+            return ui.el(.card, .{
+                .semantics = .{ .label = "Remote MCP servers" },
+            }, .{ui.column(.{ .gap = 6, .padding = 7 }, .{
+                ui.row(.{ .gap = 7, .cross = .center }, .{
+                    ui.icon(.{ .width = 13, .height = 13, .style_tokens = .{ .foreground = .accent } }, "external-link"),
+                    ui.column(.{ .gap = 2, .grow = 1 }, .{
+                        ui.text(.{}, summary),
+                        ui.text(.{ .size = .sm, .style_tokens = .{ .foreground = .text_muted } }, "Rust owns credentials, budgets, catalogs, and every approval."),
+                    }),
+                    ui.button(.{ .size = .sm, .variant = .outline, .icon = "refresh-cw", .on_press = .refresh_agent_remote_mcp, .disabled = model.agentRemoteMcpRefreshDisabled(), .semantics = .{ .label = "Refresh Remote MCP servers" } }, "Refresh"),
+                    ui.button(.{ .size = .sm, .variant = .ghost, .on_press = .toggle_agent_remote_mcp, .semantics = .{ .label = "Collapse Remote MCP servers" } }, "Collapse"),
+                }),
+                if (model.hasAgentRemoteMcpError())
+                    ui.text(.{ .wrap = true, .style_tokens = .{ .foreground = .destructive } }, model.agentRemoteMcpError())
+                else
+                    ui.el(.stack, .{}, .{}),
+                ui.column(.{ .gap = 5 }, .{rows}),
+            })});
+        }
+
+        fn agentRemoteMcpServerNode(ui: *Ui, server: anytype) Ui.Node {
+            return ui.row(.{
+                .gap = 8,
+                .padding = 6,
+                .cross = .center,
+                .style_tokens = .{ .background = .surface_subtle, .radius = .md },
+                .semantics = .{ .label = ui.fmt("Remote MCP server {s}", .{server.serverId()}) },
+            }, .{
+                ui.column(.{ .gap = 2, .grow = 1 }, .{
+                    ui.row(.{ .gap = 6, .cross = .center }, .{
+                        ui.text(.{}, server.serverId()),
+                        ui.el(.badge, .{ .variant = .secondary, .text = server.statusLabel() }, .{}),
+                    }),
+                    ui.paragraph(.{ .grow = 1 }, &.{.{ .text = server.endpoint(), .monospace = true }}),
+                    ui.text(.{ .size = .sm, .style_tokens = .{ .foreground = .text_muted } }, server.credential_source.label()),
+                    ui.text(.{ .size = .sm, .style_tokens = .{ .foreground = .text_muted } }, ui.fmt("Scopes: {s}", .{server.scopeSummary()})),
+                    ui.text(.{ .size = .sm, .style_tokens = .{ .foreground = .text_muted } }, ui.fmt("{s} · {s}", .{ server.runtimeLabel(), server.toolSummary(ui.arena) })),
+                }),
+                ui.button(.{
+                    .size = .sm,
+                    .variant = .outline,
+                    .on_press = Msg{ .connect_agent_remote_mcp = server.index },
+                    .disabled = server.connect_disabled,
+                    .semantics = .{ .label = ui.fmt("Connect Remote MCP server {s}", .{server.serverId()}) },
+                }, server.actionLabel()),
             });
         }
 
@@ -197,7 +261,7 @@ pub fn DesktopView(
                 ui.column(.{ .gap = 5, .padding = 7 }, .{
                     ui.row(.{ .gap = 6, .cross = .center }, .{
                         ui.icon(.{ .width = 13, .height = 13, .style_tokens = .{ .foreground = .warning } }, "alert"),
-                        ui.text(.{ .grow = 1 }, block.approvalTitle()),
+                        ui.text(.{ .grow = 1 }, "Decision controls"),
                         ui.text(.{ .size = .sm, .style_tokens = .{ .foreground = .text_muted } }, ui.fmt("{s} · {s}", .{ block.operationKindLabel(), block.riskLabel() })),
                     }),
                     ui.row(.{ .gap = 6, .cross = .center }, .{

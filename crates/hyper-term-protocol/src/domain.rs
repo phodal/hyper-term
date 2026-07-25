@@ -7,7 +7,8 @@ use crate::{
     AcceptedGenUiArtifact, ActionDigest, AgentExecutionContextReceiptSet, AgentPlanEntry,
     AgentToolCall, BlockId, BoundApprovalDetail, CompiledSandboxProfile, ContextReceipt,
     EVENT_SCHEMA_VERSION, EventId, LocalMcpServerRuntimeReceipt, LocalMcpToolCall,
-    LocalMcpToolCallReceipt, OperationId, RunId, SandboxLeaseId, SandboxProfileDigest,
+    LocalMcpToolCallReceipt, OperationId, RemoteMcpServerConnect, RemoteMcpServerRuntimeReceipt,
+    RemoteMcpToolCall, RemoteMcpToolCallReceipt, RunId, SandboxLeaseId, SandboxProfileDigest,
     SandboxReceipt, SandboxViolation, TaskId, TerminalId,
 };
 
@@ -46,6 +47,8 @@ pub enum OperationKind {
     AgentTool,
     McpServerLaunch,
     McpTool,
+    RemoteMcpConnect,
+    RemoteMcpTool,
     ComputerUse,
     ArtifactBuild,
     Other(String),
@@ -62,6 +65,12 @@ pub enum OperationAction {
     },
     McpToolCall {
         call: LocalMcpToolCall,
+    },
+    RemoteMcpConnect {
+        connect: Box<RemoteMcpServerConnect>,
+    },
+    RemoteMcpToolCall {
+        call: RemoteMcpToolCall,
     },
     BrokeredMcpToolCall {
         call: crate::BrokeredMcpToolCall,
@@ -297,6 +306,12 @@ pub enum DomainEvent {
     LocalMcpToolCallRecorded {
         receipt: LocalMcpToolCallReceipt,
     },
+    RemoteMcpServerRuntimeRecorded {
+        receipt: Box<RemoteMcpServerRuntimeReceipt>,
+    },
+    RemoteMcpToolCallRecorded {
+        receipt: RemoteMcpToolCallReceipt,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -444,6 +459,7 @@ mod tests {
                 }],
                 credential_scope: LocalMcpCredentialScope::ServerLifetime,
                 per_call_isolation: false,
+                credential_leases: Vec::new(),
             },
         };
 

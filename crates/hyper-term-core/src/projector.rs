@@ -298,7 +298,9 @@ impl BlockProjector {
             | DomainEvent::SandboxViolationObserved { .. }
             | DomainEvent::AgentExecutionContextRecorded { .. }
             | DomainEvent::LocalMcpServerRuntimeRecorded { .. }
-            | DomainEvent::LocalMcpToolCallRecorded { .. } => Vec::new(),
+            | DomainEvent::LocalMcpToolCallRecorded { .. }
+            | DomainEvent::RemoteMcpServerRuntimeRecorded { .. }
+            | DomainEvent::RemoteMcpToolCallRecorded { .. } => Vec::new(),
             DomainEvent::TerminalOpened {
                 terminal_id,
                 command,

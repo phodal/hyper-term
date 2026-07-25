@@ -142,6 +142,23 @@ pub(super) fn agent_start_error_response(error: StartError) -> Response {
             StatusCode::SERVICE_UNAVAILABLE,
             "Requested Agent provider is unavailable",
         ),
+        StartError::Containment(status) => status_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            match status {
+                hyper_term_sandbox::NativeSandboxProviderStatus::BackendUnavailable => {
+                    "The native Agent sandbox backend is unavailable"
+                }
+                hyper_term_sandbox::NativeSandboxProviderStatus::ProxyOnlyUnsupported => {
+                    "The native Agent sandbox cannot enforce managed proxy-only networking"
+                }
+                hyper_term_sandbox::NativeSandboxProviderStatus::PlatformUnsupported => {
+                    "This platform has no qualified native Agent sandbox"
+                }
+                hyper_term_sandbox::NativeSandboxProviderStatus::Ready => {
+                    "Requested Agent containment is unavailable"
+                }
+            },
+        ),
         StartError::ProviderMismatch => status_response(
             StatusCode::CONFLICT,
             "Agent session already uses a different provider",
@@ -175,6 +192,7 @@ pub(super) async fn close_session(
     };
     if let Some(task_id) = task_id {
         runtime.local_mcp.close_task(task_id).await;
+        runtime.remote_mcp.close_task(task_id).await;
     }
     secure_response(
         StatusCode::NO_CONTENT,
@@ -206,6 +224,7 @@ pub(super) async fn restart_session(
     };
     if let Some(task_id) = task_id {
         runtime.local_mcp.close_task(task_id).await;
+        runtime.remote_mcp.close_task(task_id).await;
     }
     let result =
         tokio::task::spawn_blocking(move || runtime.start_agent(session_id, &provider)).await;
@@ -303,6 +322,96 @@ pub(super) async fn propose_local_mcp_call(
             &local_mcp_operation_response(operation, None, None, None),
         ),
         Err(error) => local_mcp_error_response(error),
+    }
+}
+
+pub(super) async fn remote_mcp_status(
+    State(runtime): State<AgentGatewayRuntime>,
+    Query(query): Query<AgentSessionQuery>,
+) -> Response {
+    let session_id = match authorize(&runtime, &query) {
+        Ok(session_id) => session_id,
+        Err(response) => return *response,
+    };
+    let session = match runtime.session(session_id) {
+        Ok(session) => session,
+        Err(_) => return status_response(StatusCode::NOT_FOUND, "Agent session does not exist"),
+    };
+    let registered = match runtime.remote_mcp.registered_servers() {
+        Ok(registered) => registered,
+        Err(error) => return remote_mcp_error_response(error),
+    };
+    let active = match runtime
+        .remote_mcp
+        .active_server_receipts(session.task_id)
+        .await
+    {
+        Ok(active) => active,
+        Err(error) => return remote_mcp_error_response(error),
+    };
+    json_response(
+        StatusCode::OK,
+        &AgentRemoteMcpStatusResponse { registered, active },
+    )
+}
+
+pub(super) async fn propose_remote_mcp_connect(
+    State(runtime): State<AgentGatewayRuntime>,
+    Query(query): Query<AgentSessionQuery>,
+    body: Bytes,
+) -> Response {
+    let session_id = match authorize(&runtime, &query) {
+        Ok(session_id) => session_id,
+        Err(response) => return *response,
+    };
+    let session = match runtime.session(session_id) {
+        Ok(session) => session,
+        Err(_) => return status_response(StatusCode::NOT_FOUND, "Agent session does not exist"),
+    };
+    let request = match serde_json::from_slice::<AgentRemoteMcpConnectRequest>(&body) {
+        Ok(request) => request,
+        Err(_) => return status_response(StatusCode::BAD_REQUEST, "Remote MCP connect is invalid"),
+    };
+    match runtime
+        .remote_mcp
+        .propose_connect(session.task_id, &request.server_id)
+    {
+        Ok(operation) => json_response(
+            StatusCode::ACCEPTED,
+            &remote_mcp_operation_response(operation, None, None, None),
+        ),
+        Err(error) => remote_mcp_error_response(error),
+    }
+}
+
+pub(super) async fn propose_remote_mcp_call(
+    State(runtime): State<AgentGatewayRuntime>,
+    Query(query): Query<AgentSessionQuery>,
+    body: Bytes,
+) -> Response {
+    let session_id = match authorize(&runtime, &query) {
+        Ok(session_id) => session_id,
+        Err(response) => return *response,
+    };
+    let session = match runtime.session(session_id) {
+        Ok(session) => session,
+        Err(_) => return status_response(StatusCode::NOT_FOUND, "Agent session does not exist"),
+    };
+    let request = match serde_json::from_slice::<AgentRemoteMcpCallRequest>(&body) {
+        Ok(request) => request,
+        Err(_) => return status_response(StatusCode::BAD_REQUEST, "Remote MCP call is invalid"),
+    };
+    match runtime.remote_mcp.propose_tool_call(
+        session.task_id,
+        &request.server_id,
+        request.tool_name,
+        request.arguments,
+    ) {
+        Ok(operation) => json_response(
+            StatusCode::ACCEPTED,
+            &remote_mcp_operation_response(operation, None, None, None),
+        ),
+        Err(error) => remote_mcp_error_response(error),
     }
 }
 

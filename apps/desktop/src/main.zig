@@ -112,6 +112,8 @@ pub const agent_restart_effect_key_base = agent_effects.agent_restart_effect_key
 pub const deferred_webview_timer_id: u64 = 0x4854_5100;
 pub const agent_attention_effect_key = agent_effects.agent_attention_effect_key;
 pub const agent_attention_poll_timer_key = agent_effects.agent_attention_poll_timer_key;
+pub const agent_remote_mcp_status_effect_key_base = agent_effects.agent_remote_mcp_status_effect_key_base;
+pub const agent_remote_mcp_connect_effect_key_base = agent_effects.agent_remote_mcp_connect_effect_key_base;
 pub const desktop_workspace_effect_key: u64 = 0x4854_5400;
 pub const terminal_metadata_effect_key: u64 = 0x4854_5500;
 pub const terminal_metadata_poll_timer_key: u64 = 0x4854_5600;
@@ -170,6 +172,7 @@ pub const AgentDiffFileView = desktop_model.AgentDiffFileView;
 pub const AgentBlockView = desktop_model.AgentBlockView;
 pub const AgentProvider = desktop_model.AgentProvider;
 pub const AgentProviderReadiness = desktop_model.AgentProviderReadiness;
+pub const AgentProviderContainment = desktop_model.AgentProviderContainment;
 pub const AgentConnection = desktop_model.AgentConnection;
 pub const AgentTurnStatus = desktop_model.AgentTurnStatus;
 pub const AgentAttention = desktop_model.AgentAttention;
@@ -272,6 +275,11 @@ pub const Msg = union(enum) {
     apply_agent_goal_action: AgentGoalAction,
     agent_goal_updated: native_sdk.EffectResponse,
     toggle_agent_execution_context,
+    toggle_agent_remote_mcp,
+    refresh_agent_remote_mcp,
+    connect_agent_remote_mcp: u8,
+    agent_remote_mcp_status_received: native_sdk.EffectResponse,
+    agent_remote_mcp_connect_requested: native_sdk.EffectResponse,
     reject_agent_effect: []const u8,
     allow_agent_effect: []const u8,
     cancel_agent_effect: []const u8,
@@ -295,7 +303,7 @@ pub const Msg = union(enum) {
     chrome_changed: native_sdk.WindowChrome,
 
     /// Platform callbacks dispatch these messages; markup never does.
-    pub const view_unbound = .{ "toggle_session_picker", "dismiss_session_picker", "select_session", "close_session", "close_active_session", "open_agent_search", "terminal_session_closed", "terminal_metadata_received", "terminal_metadata_poll", "desktop_workspace_persisted", "agent_providers_refreshed", "provider_login_command_copied", "agent_diagnostic_copied", "agent_attention_received", "agent_attention_poll", "agent_session_started", "agent_session_restarted", "agent_session_closed", "agent_turn_started", "agent_turn_cancelled", "agent_snapshot_received", "agent_stream_line", "agent_stream_closed", "agent_config_updated", "agent_permission_decided", "agent_poll", "agent_tier2_results_received", "preview_agent_tier2_result", "agent_tier2_preview_received", "request_agent_tier2_review", "agent_tier2_review_requested", "discard_agent_tier2_result", "agent_tier2_result_discarded", "toggle_agent_goal", "toggle_agent_goal_menu", "dismiss_agent_goal_menu", "edit_agent_goal", "apply_agent_goal_action", "agent_goal_updated", "system_appearance", "chrome_changed" };
+    pub const view_unbound = .{ "toggle_session_picker", "dismiss_session_picker", "select_session", "close_session", "close_active_session", "open_agent_search", "terminal_session_closed", "terminal_metadata_received", "terminal_metadata_poll", "desktop_workspace_persisted", "agent_providers_refreshed", "provider_login_command_copied", "agent_diagnostic_copied", "agent_attention_received", "agent_attention_poll", "agent_session_started", "agent_session_restarted", "agent_session_closed", "agent_turn_started", "agent_turn_cancelled", "agent_snapshot_received", "agent_stream_line", "agent_stream_closed", "agent_config_updated", "refresh_agent_remote_mcp", "connect_agent_remote_mcp", "agent_remote_mcp_status_received", "agent_remote_mcp_connect_requested", "agent_permission_decided", "agent_poll", "agent_tier2_results_received", "preview_agent_tier2_result", "agent_tier2_preview_received", "request_agent_tier2_review", "agent_tier2_review_requested", "discard_agent_tier2_result", "agent_tier2_result_discarded", "toggle_agent_goal", "toggle_agent_goal_menu", "dismiss_agent_goal_menu", "edit_agent_goal", "apply_agent_goal_action", "agent_goal_updated", "system_appearance", "chrome_changed" };
 };
 
 // Debug watches compiled markup as a fragment instead of installing it as the
@@ -341,6 +349,10 @@ const applyAgentSnapshotResponse = AgentEffectRouter.applyAgentSnapshotResponse;
 const applyAgentStreamLine = AgentEffectRouter.applyAgentStreamLine;
 const applyAgentStreamClosed = AgentEffectRouter.applyAgentStreamClosed;
 const requestAgentComposerFocus = AgentEffectRouter.requestAgentComposerFocus;
+const requestAgentRemoteMcpStatus = AgentEffectRouter.requestAgentRemoteMcpStatus;
+const applyAgentRemoteMcpStatusResponse = AgentEffectRouter.applyAgentRemoteMcpStatusResponse;
+const requestAgentRemoteMcpConnect = AgentEffectRouter.requestAgentRemoteMcpConnect;
+const applyAgentRemoteMcpConnectResponse = AgentEffectRouter.applyAgentRemoteMcpConnectResponse;
 
 pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
     switch (msg) {
@@ -488,6 +500,18 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
                 model.agent_execution_context_expanded = !model.agent_execution_context_expanded;
             }
         },
+        .toggle_agent_remote_mcp => {
+            if (model.hasAgentRemoteMcp()) {
+                model.agent_remote_mcp.panel_open = !model.agent_remote_mcp.panel_open;
+            }
+        },
+        .refresh_agent_remote_mcp => {
+            model.agent_remote_mcp.clearError();
+            requestAgentRemoteMcpStatus(model, model.active_session_id, fx);
+        },
+        .connect_agent_remote_mcp => |index| requestAgentRemoteMcpConnect(model, index, fx),
+        .agent_remote_mcp_status_received => |response| applyAgentRemoteMcpStatusResponse(model, response),
+        .agent_remote_mcp_connect_requested => |response| applyAgentRemoteMcpConnectResponse(model, response, fx),
         .reject_agent_effect => |operation_id| requestAgentPermission(model, operation_id, "reject_once", fx),
         .allow_agent_effect => |operation_id| requestAgentPermission(model, operation_id, "allow_once", fx),
         .cancel_agent_effect => |operation_id| requestAgentPermission(model, operation_id, "cancelled", fx),
@@ -777,7 +801,8 @@ fn applyAgentProviderRefresh(model: *Model, response: native_sdk.EffectResponse)
             model.agentProviderReady(provider);
         if (ready) model.provider_login.clear();
     }
-    const ready = model.authenticated_agent_providers | model.session_auth_agent_providers;
+    const ready = (model.authenticated_agent_providers | model.session_auth_agent_providers) &
+        model.contained_agent_providers;
     if (!model.agentProviderReady(model.selected_agent_provider)) {
         model.selected_agent_provider = firstAvailableAgentProvider(ready) orelse
             firstAvailableAgentProvider(model.available_agent_providers) orelse .codex;
@@ -1227,12 +1252,14 @@ fn initializeModelWithProviderStatus(
         if (provider_status.len == 0) {
             model.available_agent_providers = legacy_providers;
             model.authenticated_agent_providers = legacy_providers;
+            model.contained_agent_providers = legacy_providers;
         } else if (!applyAgentProviderStatus(model, provider_status)) {
             // The status document crosses a process boundary. Fail closed if
             // it is malformed instead of trusting the legacy ready list.
             clearAgentProviderStatus(model);
         }
-        const ready = model.authenticated_agent_providers | model.session_auth_agent_providers;
+        const ready = (model.authenticated_agent_providers | model.session_auth_agent_providers) &
+            model.contained_agent_providers;
         model.selected_agent_provider = firstAvailableAgentProvider(ready) orelse
             firstAvailableAgentProvider(model.available_agent_providers) orelse .codex;
     }
@@ -1381,13 +1408,31 @@ fn applyAgentProviderStatus(model: *Model, source: []const u8) bool {
     var provider_missing: u8 = 0;
     var probe_failed: u8 = 0;
     var contained: u8 = 0;
+    var containment_backend_unavailable: u8 = 0;
+    var containment_proxy_unsupported: u8 = 0;
+    var containment_platform_unsupported: u8 = 0;
     for (parsed.value) |status| {
         const provider = parseAgentProvider(status.id) orelse return false;
         const bit = providerBit(provider);
         if (detected & bit != 0 or !std.mem.eql(u8, status.protocol, expectedAgentProtocol(provider))) return false;
         detected |= bit;
-        if (!std.mem.eql(u8, status.containment, "native_seatbelt")) return false;
-        contained |= bit;
+        const known_backend = std.mem.eql(u8, status.containment, "native_seatbelt") or
+            std.mem.eql(u8, status.containment, "linux_bubblewrap") or
+            std.mem.eql(u8, status.containment, "unsupported");
+        if (!known_backend) return false;
+        if (std.mem.eql(u8, status.containment_status, "ready")) {
+            if (std.mem.eql(u8, status.containment, "unsupported")) return false;
+            contained |= bit;
+        } else if (std.mem.eql(u8, status.containment_status, "backend_unavailable")) {
+            if (std.mem.eql(u8, status.containment, "unsupported")) return false;
+            containment_backend_unavailable |= bit;
+        } else if (std.mem.eql(u8, status.containment_status, "proxy_only_unsupported")) {
+            if (!std.mem.eql(u8, status.containment, "linux_bubblewrap")) return false;
+            containment_proxy_unsupported |= bit;
+        } else if (std.mem.eql(u8, status.containment_status, "platform_unsupported")) {
+            if (!std.mem.eql(u8, status.containment, "unsupported")) return false;
+            containment_platform_unsupported |= bit;
+        } else return false;
         if (std.mem.eql(u8, status.readiness, "authenticated")) {
             authenticated |= bit;
         } else if (std.mem.eql(u8, status.readiness, "available")) {
@@ -1407,6 +1452,9 @@ fn applyAgentProviderStatus(model: *Model, source: []const u8) bool {
     model.provider_missing_agent_providers = provider_missing;
     model.provider_probe_failed_agent_providers = probe_failed;
     model.contained_agent_providers = contained;
+    model.containment_backend_unavailable_agent_providers = containment_backend_unavailable;
+    model.containment_proxy_unsupported_agent_providers = containment_proxy_unsupported;
+    model.containment_platform_unsupported_agent_providers = containment_platform_unsupported;
     return true;
 }
 
@@ -1418,6 +1466,9 @@ fn clearAgentProviderStatus(model: *Model) void {
     model.provider_missing_agent_providers = 0;
     model.provider_probe_failed_agent_providers = 0;
     model.contained_agent_providers = 0;
+    model.containment_backend_unavailable_agent_providers = 0;
+    model.containment_proxy_unsupported_agent_providers = 0;
+    model.containment_platform_unsupported_agent_providers = 0;
 }
 
 fn parseAgentProvider(id: []const u8) ?AgentProvider {

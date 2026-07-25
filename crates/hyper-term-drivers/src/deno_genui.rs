@@ -16,8 +16,9 @@ use hyper_term_protocol::{
 };
 
 use crate::{
-    DEFAULT_MAX_DRIVER_FRAME_BYTES, DEFAULT_MAX_PENDING_DRIVER_OUTPUT_BYTES, DriverError,
-    DriverEvent, DriverFraming, DriverKind, DriverManifest, DriverProcess, DriverSpec, DriverState,
+    DEFAULT_DENO_MAX_RESIDENT_MEMORY_BYTES, DEFAULT_MAX_DRIVER_FRAME_BYTES,
+    DEFAULT_MAX_PENDING_DRIVER_OUTPUT_BYTES, DriverError, DriverEvent, DriverFraming, DriverKind,
+    DriverManifest, DriverProcess, DriverSpec, DriverState,
     deno_containment::compile_deno_task_sandbox, process::sandbox_permission_profile, sha256_file,
 };
 
@@ -158,6 +159,7 @@ impl DenoGenUiCompiler {
             framing: DriverFraming::JsonLines,
             max_frame_bytes: DEFAULT_MAX_DRIVER_FRAME_BYTES,
             max_pending_output_bytes: DEFAULT_MAX_PENDING_DRIVER_OUTPUT_BYTES,
+            max_resident_memory_bytes: Some(DEFAULT_DENO_MAX_RESIDENT_MEMORY_BYTES),
         })?;
         wait_until_ready(&process, &config.compiler_version, timeout)?;
         process.mark_ready()?;

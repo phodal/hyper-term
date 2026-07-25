@@ -530,10 +530,10 @@ test "Agent provider status disables unready adapters and enables Copilot ACP" {
     const agent_url = "http://127.0.0.1:55321/?token=abcdef0123456789abcdef0123456789";
     const status =
         \\[
-        \\  {"id":"codex","protocol":"codex-app-server-v2","readiness":"authenticated","containment":"native_seatbelt"},
-        \\  {"id":"codex-acp","protocol":"acp-v1","readiness":"login_required","containment":"native_seatbelt"},
-        \\  {"id":"claude-acp","protocol":"acp-v1","readiness":"probe_failed","containment":"native_seatbelt"},
-        \\  {"id":"copilot-acp","protocol":"acp-v1","readiness":"available","containment":"native_seatbelt"}
+        \\  {"id":"codex","protocol":"codex-app-server-v2","readiness":"authenticated","containment":"native_seatbelt","containment_status":"ready"},
+        \\  {"id":"codex-acp","protocol":"acp-v1","readiness":"login_required","containment":"native_seatbelt","containment_status":"ready"},
+        \\  {"id":"claude-acp","protocol":"acp-v1","readiness":"probe_failed","containment":"native_seatbelt","containment_status":"ready"},
+        \\  {"id":"copilot-acp","protocol":"acp-v1","readiness":"available","containment":"native_seatbelt","containment_status":"ready"}
         \\]
     ;
     var model = main.initialModelWithProviderStatus(terminal_url, agent_url, "", status);
@@ -565,12 +565,47 @@ test "Agent provider status disables unready adapters and enables Copilot ACP" {
     try testing.expectEqualStrings("Agent connecting", model.agentStatus());
 }
 
+test "Agent provider picker disables uncontained providers with an actionable status" {
+    const agent_url = "http://127.0.0.1:55321/?token=abcdef0123456789abcdef0123456789";
+    const status =
+        \\[
+        \\  {"id":"codex","protocol":"codex-app-server-v2","readiness":"authenticated","containment":"linux_bubblewrap","containment_status":"proxy_only_unsupported"}
+        \\]
+    ;
+    var model = main.initialModelWithProviderStatus("", agent_url, "", status);
+    try testing.expect(model.agentProviderAvailable(.codex));
+    try testing.expect(!model.agentProviderReady(.codex));
+    try testing.expectEqual(main.AgentProviderReadiness.sandbox_unavailable, model.agentProviderReadiness(.codex));
+    try testing.expectEqual(main.AgentProviderContainment.proxy_only_unsupported, model.agentProviderContainment(.codex));
+
+    var fx = main.Effects.init(testing.allocator);
+    defer fx.deinit();
+    fx.executor = .fake;
+    main.update(&model, .toggle_agent_provider_picker, &fx);
+    try testing.expectEqual(@as(usize, 1), fx.pendingFetchCount());
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tree = try buildTree(arena, &model);
+    const codex = findAnyByText(tree.root, "Codex · App Server · sandbox unavailable").?;
+    try testing.expect(tree.msgForPointer(codex.id, .up) == null);
+    try testing.expectEqual(@as(usize, 1), fx.pendingFetchCount());
+
+    model.session_slots[0].mode = .agent;
+    model.session_slots[0].agent_provider = .codex;
+    try testing.expectEqualStrings(
+        "Agent managed-network sandbox unavailable · no command executed",
+        model.agentStatus(),
+    );
+}
+
 test "Agent provider picker refreshes authentication without restarting" {
     const agent_url = "http://127.0.0.1:55321/?token=abcdef0123456789abcdef0123456789";
     const signed_out =
         \\[
-        \\  {"id":"codex","protocol":"codex-app-server-v2","readiness":"login_required","containment":"native_seatbelt"},
-        \\  {"id":"codex-acp","protocol":"acp-v1","readiness":"login_required","containment":"native_seatbelt"}
+        \\  {"id":"codex","protocol":"codex-app-server-v2","readiness":"login_required","containment":"native_seatbelt","containment_status":"ready"},
+        \\  {"id":"codex-acp","protocol":"acp-v1","readiness":"login_required","containment":"native_seatbelt","containment_status":"ready"}
         \\]
     ;
     var model = main.initialModelWithProviderStatus("", agent_url, "", signed_out);
@@ -592,8 +627,8 @@ test "Agent provider picker refreshes authentication without restarting" {
 
     const signed_in =
         \\[
-        \\  {"id":"codex","protocol":"codex-app-server-v2","readiness":"authenticated","containment":"native_seatbelt"},
-        \\  {"id":"codex-acp","protocol":"acp-v1","readiness":"authenticated","containment":"native_seatbelt"}
+        \\  {"id":"codex","protocol":"codex-app-server-v2","readiness":"authenticated","containment":"native_seatbelt","containment_status":"ready"},
+        \\  {"id":"codex-acp","protocol":"acp-v1","readiness":"authenticated","containment":"native_seatbelt","containment_status":"ready"}
         \\]
     ;
     main.update(&model, .{ .agent_providers_refreshed = .{
@@ -619,14 +654,21 @@ test "malformed Agent provider status fails closed" {
     const agent_url = "http://127.0.0.1:55321/?token=abcdef0123456789abcdef0123456789";
     const duplicate =
         \\[
-        \\  {"id":"codex","protocol":"codex-app-server-v2","readiness":"authenticated","containment":"native_seatbelt"},
-        \\  {"id":"codex","protocol":"codex-app-server-v2","readiness":"authenticated","containment":"native_seatbelt"}
+        \\  {"id":"codex","protocol":"codex-app-server-v2","readiness":"authenticated","containment":"native_seatbelt","containment_status":"ready"},
+        \\  {"id":"codex","protocol":"codex-app-server-v2","readiness":"authenticated","containment":"native_seatbelt","containment_status":"ready"}
         \\]
     ;
     const model = main.initialModelWithProviderStatus("", agent_url, "codex", duplicate);
     try testing.expectEqual(@as(u8, 0), model.available_agent_providers);
     try testing.expectEqual(@as(u8, 0), model.contained_agent_providers);
     try testing.expect(model.agentProviderUnavailable());
+
+    const missing_containment_status =
+        \\[{"id":"codex","protocol":"codex-app-server-v2","readiness":"authenticated","containment":"native_seatbelt"}]
+    ;
+    const missing = main.initialModelWithProviderStatus("", agent_url, "codex", missing_containment_status);
+    try testing.expectEqual(@as(u8, 0), missing.available_agent_providers);
+    try testing.expect(missing.agentProviderUnavailable());
 }
 
 test "Agent tabs start the brokered Codex runtime and render readiness" {
@@ -657,7 +699,7 @@ test "Agent tabs start the brokered Codex runtime and render readiness" {
     try testing.expect(model.agentComposerAutofocus());
     try testing.expectEqualStrings("Agent ready", model.agentStatus());
     try testing.expect(!model.hasAgentStatusNotice());
-    try testing.expectEqual(@as(usize, 3), fx.pendingFetchCount());
+    try testing.expectEqual(@as(usize, 4), fx.pendingFetchCount());
     try testing.expectEqual(std.http.Method.GET, fx.pendingFetchAt(1).?.method);
     try testing.expectEqualStrings(
         "http://127.0.0.1:55321/agent/session?token=abcdef0123456789abcdef0123456789&session_id=2",
@@ -670,11 +712,126 @@ test "Agent tabs start the brokered Codex runtime and render readiness" {
         "http://127.0.0.1:55321/agent/session/stream?token=abcdef0123456789abcdef0123456789&session_id=2",
         fx.pendingFetchAt(2).?.url,
     );
+    try testing.expectEqual(std.http.Method.GET, fx.pendingFetchAt(3).?.method);
+    try testing.expectEqualStrings(
+        "http://127.0.0.1:55321/agent/session/remote-mcp?token=abcdef0123456789abcdef0123456789&session_id=2",
+        fx.pendingFetchAt(3).?.url,
+    );
 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const tree = try buildTree(arena_state.allocator(), &model);
     try testing.expect(findByLabel(tree.root, "Agent prompt").?.autofocus);
+}
+
+test "Native Agent manages Remote MCP through Rust approval" {
+    const terminal_url = "http://127.0.0.1:47437/?token=0123456789abcdef0123456789abcdef";
+    const agent_url = "http://127.0.0.1:55321/?token=abcdef0123456789abcdef0123456789";
+    var model = main.initialModelWithServices(terminal_url, agent_url);
+    var fx = main.Effects.init(testing.allocator);
+    defer fx.deinit();
+    fx.executor = .fake;
+
+    main.update(&model, .choose_agent, &fx);
+    main.update(&model, .{ .agent_session_started = .{
+        .key = main.agent_start_effect_key_base + 2,
+        .status = 200,
+        .body = "{\"session_id\":2,\"provider\":\"codex\",\"protocol\":\"codex-app-server-v2\",\"status\":\"ready\"}",
+    } }, &fx);
+    main.update(&model, .{ .agent_remote_mcp_status_received = .{
+        .key = main.agent_remote_mcp_status_effect_key_base + 2,
+        .status = 200,
+        .body = "{\"registered\":[{\"server_id\":\"docs\",\"endpoint\":\"https://mcp.example.test/rpc\",\"endpoint_identity_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"requested_scopes\":[\"tools.call\"],\"credential_provider_id\":\"macos-keychain\"}],\"active\":[]}",
+    } }, &fx);
+    try testing.expect(model.hasAgentRemoteMcp());
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var tree = try buildTree(arena_state.allocator(), &model);
+    const manage = findByLabel(tree.root, "Manage Remote MCP servers").?;
+    main.update(&model, tree.msgForPointer(manage.id, .up).?, &fx);
+
+    _ = arena_state.reset(.retain_capacity);
+    tree = try buildTree(arena_state.allocator(), &model);
+    try testing.expect(findByLabel(tree.root, "Remote MCP servers") != null);
+    try testing.expect(containsText(tree.root, "https://mcp.example.test/rpc"));
+    try testing.expect(containsText(tree.root, "Credential · macOS Keychain"));
+    const connect = findByLabel(tree.root, "Connect Remote MCP server docs").?;
+    main.update(&model, tree.msgForPointer(connect.id, .up).?, &fx);
+    const request = fx.pendingFetchAt(fx.pendingFetchCount() - 1).?;
+    try testing.expectEqual(main.agent_remote_mcp_connect_effect_key_base + 2, request.key);
+    try testing.expectEqual(std.http.Method.POST, request.method);
+    try testing.expectEqualStrings("{\"server_id\":\"docs\"}", request.body);
+    try testing.expect(model.agent_remote_mcp.servers[0].connecting);
+
+    main.update(&model, .{ .agent_remote_mcp_connect_requested = .{
+        .key = main.agent_remote_mcp_connect_effect_key_base + 2,
+        .status = 202,
+        .body = "{\"state\":\"waiting_human\",\"operation_id\":\"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\",\"operation_revision\":2}",
+    } }, &fx);
+    try testing.expect(model.agent_remote_mcp.servers[0].connecting);
+    try testing.expect(!model.agent_remote_mcp.connect_request_in_flight);
+
+    main.update(&model, .{ .agent_remote_mcp_status_received = .{
+        .key = main.agent_remote_mcp_status_effect_key_base + 2,
+        .status = 200,
+        .body = "{\"registered\":[{\"server_id\":\"docs\",\"endpoint\":\"https://mcp.example.test/rpc\",\"endpoint_identity_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"requested_scopes\":[\"tools.call\"],\"credential_provider_id\":\"macos-keychain\"}],\"active\":[]}",
+    } }, &fx);
+    try testing.expect(model.agent_remote_mcp.servers[0].connecting);
+    try testing.expect(model.agent_remote_mcp.servers[0].connect_disabled);
+
+    model.agent_remote_mcp.permission_decision_in_flight = true;
+    model.active_session_id = 1;
+    main.update(&model, .{ .agent_permission_decided = .{
+        .key = main.agent_permission_effect_key_base + 2,
+        .status = 202,
+        .body = "{}",
+    } }, &fx);
+    try testing.expect(!model.agent_remote_mcp.servers[0].connecting);
+    try testing.expect(!model.agent_remote_mcp.permission_decision_in_flight);
+}
+
+test "Native Remote MCP explains an unavailable macOS Keychain credential" {
+    const terminal_url = "http://127.0.0.1:47437/?token=0123456789abcdef0123456789abcdef";
+    const agent_url = "http://127.0.0.1:55321/?token=abcdef0123456789abcdef0123456789";
+    var model = main.initialModelWithServices(terminal_url, agent_url);
+    var fx = main.Effects.init(testing.allocator);
+    defer fx.deinit();
+    fx.executor = .fake;
+
+    main.update(&model, .choose_agent, &fx);
+    main.update(&model, .{ .agent_session_started = .{
+        .key = main.agent_start_effect_key_base + 2,
+        .status = 200,
+        .body = "{\"session_id\":2,\"provider\":\"codex\",\"protocol\":\"codex-app-server-v2\",\"status\":\"ready\"}",
+    } }, &fx);
+    main.update(&model, .{ .agent_remote_mcp_status_received = .{
+        .key = main.agent_remote_mcp_status_effect_key_base + 2,
+        .status = 200,
+        .body = "{\"registered\":[{\"server_id\":\"docs\",\"endpoint\":\"https://mcp.example.test/rpc\",\"endpoint_identity_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"requested_scopes\":[\"tools.call\"],\"credential_provider_id\":\"macos-keychain\"}],\"active\":[]}",
+    } }, &fx);
+    model.agent_remote_mcp.panel_open = true;
+    try testing.expect(model.agent_remote_mcp.markConnectPending(0));
+    model.agent_remote_mcp.connect_request_in_flight = false;
+    try testing.expect(model.agent_remote_mcp.bindPendingOperation("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"));
+    model.agent_remote_mcp.permission_decision_in_flight = true;
+
+    main.update(&model, .{ .agent_permission_decided = .{
+        .key = main.agent_permission_effect_key_base + 2,
+        .status = 424,
+        .body = "Remote MCP credential is unavailable in the configured provider",
+    } }, &fx);
+    try testing.expect(!model.agent_remote_mcp.hasPendingConnect());
+    try testing.expect(model.agent_remote_mcp.error_sticky);
+    try testing.expectEqualStrings(
+        "Credential unavailable · add the reviewed item to macOS Keychain, then retry",
+        model.agentRemoteMcpError(),
+    );
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const tree = try buildTree(arena_state.allocator(), &model);
+    try testing.expect(containsText(tree.root, "Credential unavailable · add the reviewed item to macOS Keychain, then retry"));
 }
 
 test "Agent NDJSON stream applies message patches and state without polling" {

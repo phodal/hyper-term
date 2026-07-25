@@ -1,8 +1,11 @@
+    #[cfg(target_os = "macos")]
     use std::ffi::OsString;
     use std::os::unix::fs::PermissionsExt;
 
     use futures_util::StreamExt;
+    #[cfg(target_os = "macos")]
     use hyper_term_core::{ExecutionContextInputs, compile_execution_context};
+    #[cfg(target_os = "macos")]
     use hyper_term_protocol::{
         CollisionPolicy, EnvironmentPlan, ExecutionContextSpec, ExecutionMode,
         LocalMcpCredentialScope, LocalMcpServerLifecycle, RuntimeEnvironmentSpec,
@@ -35,6 +38,7 @@
         assert!(bounded.starts_with("prefix"));
     }
 
+    #[cfg(target_os = "macos")]
     fn gateway_local_mcp_config(
         temporary: &tempfile::TempDir,
         workspace: &Path,
@@ -134,6 +138,7 @@ done
                 implementation_version: "fixture-restart-1".into(),
             }],
             local_mcp_servers: Vec::new(),
+            remote_mcp: None,
             mcp_executable: None,
             genui_runtime: None,
             workbench_assets: None,
@@ -194,6 +199,7 @@ done
             codex_auth_file: None,
             acp_providers: Vec::new(),
             local_mcp_servers: vec![gateway_local_mcp_config(&temporary, &workspace)],
+            remote_mcp: None,
             mcp_executable: None,
             genui_runtime: None,
             workbench_assets: None,
@@ -297,6 +303,169 @@ done
         gateway.shutdown().await.unwrap();
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn authenticated_session_projects_keychain_remote_mcp_and_recovers_missing_item() {
+        let temporary = tempfile::tempdir().unwrap();
+        let workspace = temporary.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let codex = temporary.path().join("codex");
+        std::fs::write(
+            &codex,
+            r#"#!/bin/sh
+if [ "${1:-} ${2:-}" = "login status" ]; then exit 0; fi
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' '{"id":1,"result":{"userAgent":"remote-mcp-gateway-fixture"}}' ;;
+    *'"method":"model/list"'*) printf '%s\n' '{"id":2,"result":{"data":[{"model":"gpt-test","displayName":"GPT Test","description":"Fixture","hidden":false,"supportedReasoningEfforts":[{"reasoningEffort":"medium","description":"Medium"}],"defaultReasoningEffort":"medium","isDefault":true}]}}' ;;
+    *'"method":"skills/list"'*) printf '%s\n' '{"id":3,"result":{"data":[]}}' ;;
+    *'"method":"thread/start"'*) printf '%s\n' '{"id":4,"result":{"thread":{"id":"remote-mcp-gateway-thread"}}}' ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let host_config_path = temporary.path().join("remote-mcp.json");
+        let keychain_service = format!("dev.hyper-term.test.{}", uuid::Uuid::new_v4());
+        std::fs::write(
+            &host_config_path,
+            format!(
+                r#"{{"version":1,"servers":[{{"server_id":"docs","endpoint":"https://mcp.example.test/rpc","oauth_resource":"https://mcp.example.test","auth_audience":"mcp.example.test","requested_scopes":["tools.call"],"credential":{{"secret_id":"docs-token","macos_keychain":{{"service":"{keychain_service}","account":"docs"}}}},"budget":{{"tool_calls":8,"output_bytes":1048576,"wall_time_ms":60000}}}}]}}"#,
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &host_config_path,
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let loaded = crate::load_remote_mcp_host_config(
+            &host_config_path,
+            &workspace,
+            &temporary.path().join("remote-runtime"),
+        )
+        .unwrap();
+        let daemon = DaemonState::open(temporary.path().join("daemon-state")).unwrap();
+        let token = "0123456789abcdef0123456789abcdef".to_owned();
+        let gateway = spawn_agent_gateway(AgentGatewayConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            token: token.clone(),
+            workspace: workspace.clone(),
+            state_directory: temporary.path().join("gateway-state"),
+            daemon: daemon.clone(),
+            provider_home: temporary.path().to_owned(),
+            codex_executable: Some(codex),
+            codex_auth_file: None,
+            acp_providers: Vec::new(),
+            local_mcp_servers: Vec::new(),
+            remote_mcp: Some(AgentRemoteMcpConfig {
+                servers: loaded.servers,
+                credential_broker: loaded.credential_broker,
+            }),
+            mcp_executable: None,
+            genui_runtime: None,
+            workbench_assets: None,
+            debug_capsule: None,
+            tier2_runner: None,
+            control_socket: temporary.path().join("hyperd.sock"),
+        })
+        .await
+        .unwrap();
+        let session_path = format!("/agent/session?token={token}&session_id=15&provider=codex");
+        let (status, _) = request_path(gateway.address(), &session_path, "POST", b"{}").await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+        let mcp_path = format!("/agent/session/remote-mcp?token={token}&session_id=15");
+        let (status, body) = request_path(gateway.address(), &mcp_path, "GET", b"").await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+        let inventory: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(inventory["registered"][0]["server_id"], "docs");
+        assert_eq!(inventory["registered"][0]["requested_scopes"][0], "tools.call");
+        assert_eq!(
+            inventory["registered"][0]["credential_provider_id"],
+            "macos-keychain"
+        );
+        assert!(!String::from_utf8_lossy(&body).contains(&keychain_service));
+        assert_eq!(inventory["active"].as_array().unwrap().len(), 0);
+
+        let (status, body) = request_path(
+            gateway.address(),
+            &mcp_path,
+            "POST",
+            br#"{"server_id":"docs"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED.as_u16());
+        let connect: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(connect["state"], "waiting_human");
+        let (status, body) = request_path(gateway.address(), &session_path, "GET", b"").await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+        let projected = String::from_utf8(body).unwrap();
+        assert!(projected.contains("https://mcp.example.test/rpc"));
+        assert!(projected.contains("tools.call"));
+        assert!(!projected.contains(&keychain_service));
+
+        let permission_path = format!("/agent/session/permission?token={token}&session_id=15");
+        let approval = serde_json::json!({
+            "operation_id": connect["operation_id"],
+            "expected_revision": connect["operation_revision"],
+            "approval_detail_digest": approval_digest(
+                &daemon,
+                serde_json::from_value(connect["operation_id"].clone()).unwrap(),
+            ),
+            "decision": "reject_once"
+        });
+        let (status, body) = request_path(
+            gateway.address(),
+            &permission_path,
+            "POST",
+            &serde_json::to_vec(&approval).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED.as_u16());
+        let rejected: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(rejected["state"], "cancelled");
+        assert_eq!(rejected.get("runtime"), None);
+
+        let (status, body) = request_path(
+            gateway.address(),
+            &mcp_path,
+            "POST",
+            br#"{"server_id":"docs"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED.as_u16());
+        let connect: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let approval = serde_json::json!({
+            "operation_id": connect["operation_id"],
+            "expected_revision": connect["operation_revision"],
+            "approval_detail_digest": approval_digest(
+                &daemon,
+                serde_json::from_value(connect["operation_id"].clone()).unwrap(),
+            ),
+            "decision": "allow_once"
+        });
+        let (status, body) = request_path(
+            gateway.address(),
+            &permission_path,
+            "POST",
+            &serde_json::to_vec(&approval).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FAILED_DEPENDENCY.as_u16());
+        assert_eq!(
+            body,
+            b"Remote MCP credential is unavailable in the configured provider"
+        );
+        assert!(!String::from_utf8_lossy(&body).contains(&keychain_service));
+        let (status, body) = request_path(gateway.address(), &mcp_path, "GET", b"").await;
+        assert_eq!(status, StatusCode::OK.as_u16());
+        let inventory: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(inventory["active"].as_array().unwrap().is_empty());
+        gateway.shutdown().await.unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn provider_endpoint_observes_login_without_gateway_restart() {
         let temporary = tempfile::tempdir().expect("temporary provider home");
@@ -334,6 +503,7 @@ done
             codex_auth_file: Some(temporary.path().join(".codex/auth.json")),
             acp_providers: Vec::new(),
             local_mcp_servers: Vec::new(),
+            remote_mcp: None,
             mcp_executable: None,
             genui_runtime: None,
             workbench_assets: None,
@@ -993,6 +1163,7 @@ done
             codex_auth_file: None,
             acp_providers: Vec::new(),
             local_mcp_servers: Vec::new(),
+            remote_mcp: None,
             mcp_executable: None,
             genui_runtime: None,
             workbench_assets: Some(workbench_assets),
@@ -1075,6 +1246,7 @@ done
             codex_auth_file: None,
             acp_providers: Vec::new(),
             local_mcp_servers: Vec::new(),
+            remote_mcp: None,
             mcp_executable: None,
             genui_runtime: None,
             workbench_assets: None,
@@ -1239,6 +1411,7 @@ done
             codex_auth_file: None,
             acp_providers: Vec::new(),
             local_mcp_servers: Vec::new(),
+            remote_mcp: None,
             mcp_executable: None,
             genui_runtime: None,
             workbench_assets: None,

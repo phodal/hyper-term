@@ -38,9 +38,10 @@ use crate::{
     AgentClientError, AgentContainmentConfig, AgentDriverEvent, AgentEffectAuthorization,
     AgentEffectKind, AgentEffectProposal, AgentHostOperation, AgentHostRequest, AgentHostResponse,
     AgentSessionCapabilities, AgentSessionConfigValue, AgentTerminalEnvironmentVariable,
-    DEFAULT_MAX_PENDING_DRIVER_OUTPUT_BYTES, DriverError, DriverEvent, DriverFraming, DriverKind,
-    DriverManifest, DriverProcess, DriverSpec, DriverState, ExternalRequestId,
-    StructuredAgentClient, StructuredAgentProtocol, process::BoundedDriverInbox, sha256_file,
+    DEFAULT_AGENT_MAX_RESIDENT_MEMORY_BYTES, DEFAULT_MAX_PENDING_DRIVER_OUTPUT_BYTES, DriverError,
+    DriverEvent, DriverFraming, DriverKind, DriverManifest, DriverProcess, DriverSpec, DriverState,
+    ExternalRequestId, StructuredAgentClient, StructuredAgentProtocol, process::BoundedDriverInbox,
+    sha256_file,
 };
 
 const ACP_FRAME_BYTES: usize = 2 * 1024 * 1024;
@@ -348,6 +349,7 @@ impl AcpAgentClient {
             framing: DriverFraming::JsonLines,
             max_frame_bytes: ACP_FRAME_BYTES,
             max_pending_output_bytes: DEFAULT_MAX_PENDING_DRIVER_OUTPUT_BYTES,
+            max_resident_memory_bytes: Some(DEFAULT_AGENT_MAX_RESIDENT_MEMORY_BYTES),
         })?;
         Ok(Self {
             process,

@@ -191,6 +191,15 @@ pub const ApprovalActionDetail = struct {
     arguments_bytes: ?u32 = null,
     arguments_truncated: ?bool = null,
     proposal_digest: ?[]const u8 = null,
+    endpoint: ?[]const u8 = null,
+    endpoint_identity_digest: ?[]const u8 = null,
+    oauth_resource: ?[]const u8 = null,
+    auth_audience: ?[]const u8 = null,
+    requested_scopes: []const []const u8 = &.{},
+    credential_binding_id: ?[]const u8 = null,
+    tool_call_budget: ?u16 = null,
+    output_budget_bytes: ?u64 = null,
+    wall_time_budget_ms: ?u64 = null,
     kind: ?[]const u8 = null,
     payload_digest: ?[]const u8 = null,
 };
@@ -317,6 +326,37 @@ pub const ProviderStatus = struct {
     protocol: []const u8,
     readiness: []const u8,
     containment: []const u8,
+    containment_status: []const u8,
+};
+
+pub const RemoteMcpRegisteredServer = struct {
+    server_id: []const u8,
+    endpoint: []const u8,
+    endpoint_identity_digest: []const u8,
+    requested_scopes: []const []const u8 = &.{},
+    credential_provider_id: ?[]const u8 = null,
+};
+
+pub const RemoteMcpRuntime = struct {
+    connect: struct {
+        server_id: []const u8,
+    },
+    server_name: []const u8,
+    server_version: []const u8,
+    tools: []const struct {
+        name: []const u8,
+    } = &.{},
+};
+
+pub const RemoteMcpStatus = struct {
+    registered: []const RemoteMcpRegisteredServer,
+    active: []const RemoteMcpRuntime,
+};
+
+pub const RemoteMcpOperationResponse = struct {
+    state: []const u8,
+    operation_id: []const u8,
+    operation_revision: u64,
 };
 
 test "snapshot and streaming patch contracts parse the Rust projection" {

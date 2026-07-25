@@ -3,7 +3,7 @@ use std::path::{Component, Path, PathBuf};
 
 use hyper_term_protocol::{
     Actor, BindingLifetime, BindingScope, CapabilityLease, CollisionPolicy, ContextBindingReceipt,
-    ContextDigest, ContextReceipt, CredentialRequirement, DerivedBinding,
+    ContextDigest, ContextReceipt, CredentialExposure, CredentialRequirement, DerivedBinding,
     EXECUTION_CONTEXT_SCHEMA_VERSION, EnvironmentBindingOrigin, EnvironmentBindingSpec,
     EnvironmentClass, EnvironmentPlanDigest, EnvironmentSource, ExecutionCapabilityLease,
     ExecutionContextSpec, ExecutionMode, OperationId, OverridePolicy, ResolvedEnvironmentBinding,
@@ -646,6 +646,25 @@ fn validate_credentials(
         {
             return Err(ExecutionContextError::InvalidCredentialRequirement);
         }
+        match &credential.exposure {
+            CredentialExposure::Environment { name }
+                if name == &credential.target_name && validate_environment_name(name).is_ok() => {}
+            CredentialExposure::HttpHeader { name }
+                if name == &credential.target_name
+                    && !name.is_empty()
+                    && name.len() <= 128
+                    && name.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
+                    }) => {}
+            CredentialExposure::PrivateFile { relative_path }
+                if validate_environment_name(&credential.target_name).is_ok()
+                    && !relative_path.as_os_str().is_empty()
+                    && !relative_path.is_absolute()
+                    && relative_path
+                        .components()
+                        .all(|component| matches!(component, Component::Normal(_))) => {}
+            _ => return Err(ExecutionContextError::InvalidCredentialRequirement),
+        }
         if !ids.insert(&credential.binding_id) {
             return Err(ExecutionContextError::DuplicateCredentialBinding(
                 credential.binding_id.clone(),
@@ -1041,6 +1060,9 @@ mod tests {
             audience: "managed-connect-proxy".into(),
             scope: BindingScope::ProcessTree,
             lifetime: BindingLifetime::Task,
+            exposure: hyper_term_protocol::CredentialExposure::Environment {
+                name: "HTTPS_PROXY".into(),
+            },
         });
         let (without_credentials, _) =
             compile_execution_context(&spec(&root), &ExecutionContextInputs::default()).unwrap();
@@ -1187,6 +1209,9 @@ mod tests {
             audience: "api.github.com".into(),
             scope: BindingScope::Operation,
             lifetime: BindingLifetime::Operation,
+            exposure: hyper_term_protocol::CredentialExposure::Environment {
+                name: "GITHUB_TOKEN".into(),
+            },
         });
         assert!(matches!(
             compile_authorized_execution_plan(

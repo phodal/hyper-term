@@ -9,6 +9,7 @@ const std = @import("std");
 const native_sdk = @import("native_sdk");
 const agent_projection = @import("agent_projection.zig");
 const agent_provider = @import("agent_provider.zig");
+const agent_remote_mcp = @import("agent_remote_mcp.zig");
 const agent_start_policy = @import("agent_start_policy.zig");
 const agent_wire = @import("agent_wire.zig");
 const desktop_model = @import("desktop_model.zig");
@@ -76,6 +77,50 @@ pub const agent_goal_effect_key_base: u64 = 0x4854_5000;
 pub const agent_restart_effect_key_base: u64 = 0x4854_5100;
 pub const agent_attention_effect_key: u64 = 0x4854_5200;
 pub const agent_attention_poll_timer_key: u64 = 0x4854_5300;
+pub const agent_remote_mcp_status_effect_key_base: u64 = 0x4854_5900;
+pub const agent_remote_mcp_connect_effect_key_base: u64 = 0x4854_5a00;
+
+fn remoteMcpCredentialFailureMessage(
+    source: agent_remote_mcp.CredentialSource,
+    body: []const u8,
+) ?[]const u8 {
+    if (std.mem.eql(u8, body, "Remote MCP credential is unavailable in the configured provider")) {
+        return switch (source) {
+            .macos_keychain => "Credential unavailable · add the reviewed item to macOS Keychain, then retry",
+            .linux_secret_service => "Credential unavailable · add the reviewed item to Linux Secret Service, then retry",
+            .host_environment => "Credential unavailable · set the reviewed host environment value and restart Hyper Term",
+            else => "Credential unavailable · update the reviewed credential provider, then retry",
+        };
+    }
+    if (std.mem.eql(u8, body, "Remote MCP credential version no longer matches the reviewed configuration")) {
+        return "Credential version changed · update the reviewed Remote MCP configuration";
+    }
+    if (std.mem.eql(u8, body, "Remote MCP credential provider could not complete the lookup safely")) {
+        return switch (source) {
+            .macos_keychain => "Keychain lookup failed · unlock macOS Keychain and retry",
+            .linux_secret_service => "Secret Service lookup failed · unlock the Linux keyring and retry",
+            else => "Credential lookup failed · check the reviewed provider and retry",
+        };
+    }
+    return null;
+}
+
+test "Linux Secret Service failures remain actionable and redacted" {
+    try std.testing.expectEqualStrings(
+        "Credential unavailable · add the reviewed item to Linux Secret Service, then retry",
+        remoteMcpCredentialFailureMessage(
+            .linux_secret_service,
+            "Remote MCP credential is unavailable in the configured provider",
+        ).?,
+    );
+    try std.testing.expectEqualStrings(
+        "Secret Service lookup failed · unlock the Linux keyring and retry",
+        remoteMcpCredentialFailureMessage(
+            .linux_secret_service,
+            "Remote MCP credential provider could not complete the lookup safely",
+        ).?,
+    );
+}
 
 pub fn Router(comptime Effects: type) type {
     return struct {
@@ -301,6 +346,19 @@ pub fn Router(comptime Effects: type) type {
             ) catch null;
         }
 
+        fn writeAgentRemoteMcpUrl(model: *const Model, session_id: u8, storage: []u8) ?[]const u8 {
+            const base_url = model.agent_base_url_storage[0..model.agent_base_url_len];
+            const marker = "/?token=";
+            const marker_index = std.mem.indexOf(u8, base_url, marker) orelse return null;
+            const origin = base_url[0..marker_index];
+            const token = base_url[marker_index + marker.len ..];
+            return std.fmt.bufPrint(
+                storage,
+                "{s}/agent/session/remote-mcp?token={s}&session_id={d}",
+                .{ origin, token, session_id },
+            ) catch null;
+        }
+
         fn writeAgentConfigUrl(model: *const Model, session_id: u8, storage: []u8) ?[]const u8 {
             const base_url = model.agent_base_url_storage[0..model.agent_base_url_len];
             const marker = "/?token=";
@@ -434,6 +492,7 @@ pub fn Router(comptime Effects: type) type {
                     requestAgentComposerFocus(model);
                     requestAgentSnapshot(model, session_id, fx);
                     requestAgentStream(model, session_id, fx);
+                    requestAgentRemoteMcpStatus(model, session_id, fx);
                 } else {
                     setAgentError(model, agentStartFailureMessage(response));
                 }
@@ -606,17 +665,45 @@ pub fn Router(comptime Effects: type) type {
                 .on_response = Effects.responseMsg(.agent_permission_decided),
             });
             model.agent_permission_in_flight_session_id = session.id;
+            if (model.agent_remote_mcp.ownsPendingOperation(operation_id)) {
+                model.agent_remote_mcp.permission_decision_in_flight = true;
+            }
             model.agent_rejection_in_flight_session_id = if (std.mem.eql(u8, decision, "reject_once")) session.id else 0;
             model.agent_error_len = 0;
         }
 
         pub fn applyAgentPermissionResponse(model: *Model, response: native_sdk.EffectResponse, fx: *Effects) void {
             const session_id = effectSessionId(response.key, agent_permission_effect_key_base) orelse return;
+            const remote_mcp_decision = model.agent_remote_mcp.session_id == session_id and
+                model.agent_remote_mcp.permission_decision_in_flight;
+            const remote_credential_source = model.agent_remote_mcp.pendingCredentialSource();
+            if (remote_mcp_decision) {
+                model.agent_remote_mcp.permission_decision_in_flight = false;
+            }
             if (model.agent_permission_in_flight_session_id == session_id) {
                 model.agent_permission_in_flight_session_id = 0;
             }
-            if (session_id != model.active_session_id) return;
             const accepted = response.outcome == .ok and response.status == 202 and !response.truncated;
+            const remote_runtime_failure = remote_mcp_decision and
+                response.outcome == .ok and !response.truncated and
+                remoteMcpCredentialFailureMessage(remote_credential_source, response.body) != null;
+            if (remote_mcp_decision and (accepted or remote_runtime_failure)) {
+                model.agent_remote_mcp.clearPendingConnect();
+            }
+            if (remote_runtime_failure) {
+                model.agent_remote_mcp.setStickyError(
+                    remoteMcpCredentialFailureMessage(remote_credential_source, response.body).?,
+                );
+            }
+            if (session_id != model.active_session_id) return;
+            if (remote_runtime_failure) {
+                setAgentError(model, model.agent_remote_mcp.errorMessage());
+                model.agent_rejection_in_flight_session_id = 0;
+                model.agent_turn_status = .running;
+                requestAgentSnapshot(model, session_id, fx);
+                scheduleAgentRefresh(session_id, fx);
+                return;
+            }
             if (!accepted) {
                 model.agent_rejection_in_flight_session_id = 0;
                 model.agent_turn_status = .waiting_approval;
@@ -628,7 +715,117 @@ pub fn Router(comptime Effects: type) type {
             }
             model.agent_rejection_in_flight_session_id = 0;
             model.agent_turn_status = .running;
+            requestAgentRemoteMcpStatus(model, session_id, fx);
             requestAgentTier2Results(model, session_id, fx);
+            scheduleAgentRefresh(session_id, fx);
+        }
+
+        pub fn requestAgentRemoteMcpStatus(model: *Model, session_id: u8, fx: *Effects) void {
+            const session = findSession(model, session_id) orelse return;
+            if (session.mode != .agent or session.agent_connection != .ready) return;
+            if (model.agent_remote_mcp.session_id != session_id) {
+                model.agent_remote_mcp.reset(session_id);
+            }
+            if (model.agent_remote_mcp.status_in_flight or
+                model.agent_remote_mcp.connect_request_in_flight) return;
+            var storage: [agent_effect_url_capacity + 32]u8 = undefined;
+            const request_url = writeAgentRemoteMcpUrl(model, session_id, &storage) orelse return;
+            model.agent_remote_mcp.status_in_flight = true;
+            for (model.agent_remote_mcp.servers[0..model.agent_remote_mcp.server_count]) |*server| {
+                server.connect_disabled = true;
+            }
+            fx.fetch(.{
+                .key = agent_remote_mcp_status_effect_key_base + session_id,
+                .url = request_url,
+                .timeout_ms = 4_000,
+                .on_response = Effects.responseMsg(.agent_remote_mcp_status_received),
+            });
+        }
+
+        pub fn applyAgentRemoteMcpStatusResponse(model: *Model, response: native_sdk.EffectResponse) void {
+            const session_id = effectSessionId(response.key, agent_remote_mcp_status_effect_key_base) orelse return;
+            if (model.agent_remote_mcp.session_id == session_id) {
+                model.agent_remote_mcp.status_in_flight = false;
+            }
+            if (session_id != model.active_session_id or
+                model.agent_remote_mcp.session_id != session_id) return;
+            if (response.outcome != .ok or response.status != 200 or response.truncated) {
+                model.agent_remote_mcp.loaded = true;
+                model.agent_remote_mcp.setError("Remote MCP inventory could not be refreshed");
+                return;
+            }
+            if (!agent_remote_mcp.projectStatus(&model.agent_remote_mcp, session_id, response.body)) {
+                model.agent_remote_mcp.loaded = true;
+                model.agent_remote_mcp.setError("Remote MCP inventory was invalid");
+            }
+        }
+
+        pub fn requestAgentRemoteMcpConnect(model: *Model, index: u8, fx: *Effects) void {
+            const session = model.activeSession();
+            if (session.mode != .agent or session.agent_connection != .ready or
+                model.agent_remote_mcp.session_id != session.id or
+                index >= model.agent_remote_mcp.server_count) return;
+            const server_id = model.agent_remote_mcp.servers[index].serverId();
+            var server_id_storage: [agent_remote_mcp.max_server_id_bytes]u8 = undefined;
+            @memcpy(server_id_storage[0..server_id.len], server_id);
+            if (!model.agent_remote_mcp.markConnectPending(index)) return;
+            var url_storage: [agent_effect_url_capacity + 32]u8 = undefined;
+            const request_url = writeAgentRemoteMcpUrl(model, session.id, &url_storage) orelse {
+                model.agent_remote_mcp.clearPendingConnect();
+                return;
+            };
+            var body_storage: [agent_remote_mcp.max_server_id_bytes + 32]u8 = undefined;
+            const body = std.fmt.bufPrint(
+                &body_storage,
+                "{{\"server_id\":\"{s}\"}}",
+                .{server_id_storage[0..server_id.len]},
+            ) catch {
+                model.agent_remote_mcp.clearPendingConnect();
+                return;
+            };
+            fx.fetch(.{
+                .key = agent_remote_mcp_connect_effect_key_base + session.id,
+                .method = .POST,
+                .url = request_url,
+                .body = body,
+                .timeout_ms = 4_000,
+                .on_response = Effects.responseMsg(.agent_remote_mcp_connect_requested),
+            });
+        }
+
+        pub fn applyAgentRemoteMcpConnectResponse(model: *Model, response: native_sdk.EffectResponse, fx: *Effects) void {
+            const session_id = effectSessionId(response.key, agent_remote_mcp_connect_effect_key_base) orelse return;
+            if (session_id != model.active_session_id or
+                model.agent_remote_mcp.session_id != session_id) return;
+            model.agent_remote_mcp.connect_request_in_flight = false;
+            const accepted = response.outcome == .ok and response.status == 202 and !response.truncated;
+            if (!accepted) {
+                model.agent_remote_mcp.clearPendingConnect();
+                model.agent_remote_mcp.setError("Remote MCP connection request was not accepted");
+                return;
+            }
+            const parsed = std.json.parseFromSlice(
+                agent_wire.RemoteMcpOperationResponse,
+                std.heap.page_allocator,
+                response.body,
+                .{ .ignore_unknown_fields = true },
+            ) catch {
+                model.agent_remote_mcp.clearPendingConnect();
+                model.agent_remote_mcp.setError("Remote MCP connection response was invalid");
+                return;
+            };
+            defer parsed.deinit();
+            if (!std.mem.eql(u8, parsed.value.state, "waiting_human") or
+                !validOperationId(parsed.value.operation_id) or
+                parsed.value.operation_revision == 0 or
+                !model.agent_remote_mcp.bindPendingOperation(parsed.value.operation_id))
+            {
+                model.agent_remote_mcp.clearPendingConnect();
+                model.agent_remote_mcp.setError("Remote MCP connection response was invalid");
+                return;
+            }
+            model.agent_remote_mcp.clearError();
+            requestAgentSnapshot(model, session_id, fx);
             scheduleAgentRefresh(session_id, fx);
         }
 
@@ -755,6 +952,7 @@ pub fn Router(comptime Effects: type) type {
             if (session.mode == .agent and session.agent_connection == .ready) {
                 requestAgentSnapshot(model, session.id, fx);
                 requestAgentStream(model, session.id, fx);
+                requestAgentRemoteMcpStatus(model, session.id, fx);
             }
         }
 

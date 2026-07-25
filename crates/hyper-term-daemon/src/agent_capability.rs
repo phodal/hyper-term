@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use hyper_term_protocol::TaskId;
+use hyper_term_protocol::{AgentCapabilityRequestId, OperationId, TaskId};
 
 use crate::DaemonError;
 
@@ -15,6 +15,22 @@ pub const DEFAULT_AGENT_INVALID_REQUEST_LIMIT: usize = 8;
 const MAX_AGENT_CAPABILITY_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const MAX_AGENT_INVALID_REQUEST_LIMIT: usize = 64;
 const MAX_AGENT_CAPABILITY_TOOLS: usize = 16;
+const MAX_AGENT_PENDING_OPERATIONS: usize = 128;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct AgentCapabilityBinding {
+    pub(super) connector_request_id: AgentCapabilityRequestId,
+    pub(super) tool_name: String,
+    pub(super) proposal_digest: String,
+    pub(super) arguments_digest: String,
+}
+
+#[derive(Default)]
+struct AgentCapabilityState {
+    bindings: HashMap<OperationId, AgentCapabilityBinding>,
+    reserved_request_ids: HashSet<AgentCapabilityRequestId>,
+    completed_bindings: VecDeque<OperationId>,
+}
 
 #[derive(Clone, Debug)]
 pub struct AgentCapabilityPolicy {
@@ -115,6 +131,7 @@ pub(super) struct CapabilityControl {
     invalid_request_limit: Option<usize>,
     next_connection_id: AtomicU64,
     connections: Mutex<HashMap<u64, UnixStream>>,
+    capability_state: Mutex<AgentCapabilityState>,
     on_revoke: Mutex<Option<RevocationCallback>>,
 }
 
@@ -127,6 +144,7 @@ impl CapabilityControl {
             invalid_request_limit: None,
             next_connection_id: AtomicU64::new(1),
             connections: Mutex::new(HashMap::new()),
+            capability_state: Mutex::new(AgentCapabilityState::default()),
             on_revoke: Mutex::new(None),
         })
     }
@@ -145,6 +163,7 @@ impl CapabilityControl {
             invalid_request_limit: Some(policy.invalid_request_limit),
             next_connection_id: AtomicU64::new(1),
             connections: Mutex::new(HashMap::new()),
+            capability_state: Mutex::new(AgentCapabilityState::default()),
             on_revoke: Mutex::new(Some(on_revoke)),
         }))
     }
@@ -196,6 +215,102 @@ impl CapabilityControl {
         }
     }
 
+    pub(super) fn bind_operation(
+        &self,
+        operation_id: OperationId,
+        binding: AgentCapabilityBinding,
+    ) -> Result<(), DaemonError> {
+        let mut state = self
+            .capability_state
+            .lock()
+            .map_err(|_| DaemonError::AgentCapabilityStatePoisoned)?;
+        if !state
+            .reserved_request_ids
+            .contains(&binding.connector_request_id)
+            || state.bindings.contains_key(&operation_id)
+        {
+            return Err(DaemonError::AgentCapabilityBindingMismatch);
+        }
+        state
+            .reserved_request_ids
+            .remove(&binding.connector_request_id);
+        state.bindings.insert(operation_id, binding);
+        Ok(())
+    }
+
+    pub(super) fn reserve_request(
+        &self,
+        connector_request_id: &AgentCapabilityRequestId,
+    ) -> Result<(), DaemonError> {
+        let mut state = self
+            .capability_state
+            .lock()
+            .map_err(|_| DaemonError::AgentCapabilityStatePoisoned)?;
+        if state.reserved_request_ids.contains(connector_request_id) {
+            return Err(DaemonError::AgentCapabilityBindingMismatch);
+        }
+        if let Some(operation_id) = state.bindings.iter().find_map(|(operation_id, binding)| {
+            (binding.connector_request_id == *connector_request_id).then_some(*operation_id)
+        }) {
+            let Some(position) = state
+                .completed_bindings
+                .iter()
+                .position(|completed| *completed == operation_id)
+            else {
+                return Err(DaemonError::AgentCapabilityBindingMismatch);
+            };
+            state.completed_bindings.remove(position);
+            state.bindings.remove(&operation_id);
+        }
+        while state.bindings.len() + state.reserved_request_ids.len()
+            >= MAX_AGENT_PENDING_OPERATIONS
+        {
+            let Some(completed) = state.completed_bindings.pop_front() else {
+                return Err(DaemonError::AgentCapabilityBindingMismatch);
+            };
+            state.bindings.remove(&completed);
+        }
+        state
+            .reserved_request_ids
+            .insert(connector_request_id.clone());
+        Ok(())
+    }
+
+    pub(super) fn release_request(&self, connector_request_id: &AgentCapabilityRequestId) {
+        if let Ok(mut state) = self.capability_state.lock() {
+            state.reserved_request_ids.remove(connector_request_id);
+        }
+    }
+
+    pub(super) fn operation_binding(
+        &self,
+        operation_id: OperationId,
+    ) -> Result<Option<AgentCapabilityBinding>, DaemonError> {
+        Ok(self
+            .capability_state
+            .lock()
+            .map_err(|_| DaemonError::AgentCapabilityStatePoisoned)?
+            .bindings
+            .get(&operation_id)
+            .cloned())
+    }
+
+    pub(super) fn mark_operation_terminal(
+        &self,
+        operation_id: OperationId,
+    ) -> Result<(), DaemonError> {
+        let mut state = self
+            .capability_state
+            .lock()
+            .map_err(|_| DaemonError::AgentCapabilityStatePoisoned)?;
+        if state.bindings.contains_key(&operation_id)
+            && !state.completed_bindings.contains(&operation_id)
+        {
+            state.completed_bindings.push_back(operation_id);
+        }
+        Ok(())
+    }
+
     pub(super) fn revoke(&self, reason: CapabilityRevocationReason) {
         if self.revoked.swap(true, Ordering::AcqRel) {
             return;
@@ -204,6 +319,11 @@ impl CapabilityControl {
             for (_, stream) in connections.drain() {
                 let _ = stream.shutdown(Shutdown::Both);
             }
+        }
+        if let Ok(mut state) = self.capability_state.lock() {
+            state.bindings.clear();
+            state.reserved_request_ids.clear();
+            state.completed_bindings.clear();
         }
         let callback = self
             .on_revoke
@@ -233,4 +353,77 @@ fn lock_io<T>(mutex: &Mutex<T>) -> io::Result<std::sync::MutexGuard<'_, T>> {
     mutex
         .lock()
         .map_err(|_| io::Error::other("capability connection registry is poisoned"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completed_bindings_are_evicted_before_capacity_blocks_new_work() {
+        let control = CapabilityControl::desktop();
+        let mut first_operation = None;
+        for value in 0..MAX_AGENT_PENDING_OPERATIONS as u64 {
+            let request_id = AgentCapabilityRequestId::Unsigned(value);
+            let operation_id = OperationId::new();
+            first_operation.get_or_insert(operation_id);
+            control.reserve_request(&request_id).unwrap();
+            control
+                .bind_operation(operation_id, binding(request_id))
+                .unwrap();
+            control.mark_operation_terminal(operation_id).unwrap();
+        }
+
+        let next_request_id = AgentCapabilityRequestId::Unsigned(999);
+        let next_operation = OperationId::new();
+        control.reserve_request(&next_request_id).unwrap();
+        control
+            .bind_operation(next_operation, binding(next_request_id))
+            .unwrap();
+
+        let state = control.capability_state.lock().unwrap();
+        assert_eq!(state.bindings.len(), MAX_AGENT_PENDING_OPERATIONS);
+        assert!(!state.bindings.contains_key(&first_operation.unwrap()));
+        assert!(state.bindings.contains_key(&next_operation));
+    }
+
+    #[test]
+    fn a_connector_request_id_can_be_reused_after_its_result_is_terminal() {
+        let control = CapabilityControl::desktop();
+        let request_id = AgentCapabilityRequestId::Unsigned(19);
+        let first_operation = OperationId::new();
+        control.reserve_request(&request_id).unwrap();
+        control
+            .bind_operation(first_operation, binding(request_id.clone()))
+            .unwrap();
+        control.mark_operation_terminal(first_operation).unwrap();
+
+        control.reserve_request(&request_id).unwrap();
+        let second_operation = OperationId::new();
+        control
+            .bind_operation(second_operation, binding(request_id))
+            .unwrap();
+
+        assert!(
+            control
+                .operation_binding(first_operation)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            control
+                .operation_binding(second_operation)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    fn binding(connector_request_id: AgentCapabilityRequestId) -> AgentCapabilityBinding {
+        AgentCapabilityBinding {
+            connector_request_id,
+            tool_name: "hyper_term.diff.review".into(),
+            proposal_digest: "a".repeat(64),
+            arguments_digest: "b".repeat(64),
+        }
+    }
 }

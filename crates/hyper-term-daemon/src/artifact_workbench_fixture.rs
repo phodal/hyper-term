@@ -63,6 +63,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             implementation_version: "artifact-workbench-fixture-1".into(),
         }],
         local_mcp_servers: Vec::new(),
+        remote_mcp: None,
         mcp_executable: None,
         genui_runtime: Some(AgentGenUiRuntimeConfig {
             deno_executable: deno,

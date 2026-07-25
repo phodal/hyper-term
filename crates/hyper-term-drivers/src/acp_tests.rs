@@ -5,8 +5,10 @@ use hyper_term_protocol::OperationId;
 use tempfile::TempDir;
 
 use super::*;
+#[cfg(target_os = "macos")]
+use crate::AgentCredentialBinding;
+use crate::AgentSessionConfigKind;
 use crate::acp_capabilities::MAX_AVAILABLE_COMMANDS;
-use crate::{AgentCredentialBinding, AgentSessionConfigKind};
 
 fn fake_agent(script: &str) -> (TempDir, PathBuf) {
     let temporary = TempDir::new().unwrap();

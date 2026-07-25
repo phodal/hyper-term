@@ -14,6 +14,7 @@ hyper-term-protocol = { path = "../hyper-term-protocol" }
 hyper-term-sandbox = { path = "../hyper-term-sandbox" }
 libc.workspace = true
 process-wrap.workspace = true
+reqwest.workspace = true
 rmcp.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -24,4 +25,7 @@ tokio.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
+axum-server = { version = "0.8.0", features = ["tls-rustls"] }
+rcgen = "0.13.2"
 tempfile.workspace = true

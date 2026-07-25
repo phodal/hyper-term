@@ -298,7 +298,8 @@ real_pid=$!
       'role=button name="Send prompt".*enabled=true'
   else
     native automate assert --timeout-ms 150000 \
-      'Request rejected' \
+      'Permission review needs attention' \
+      'The user rejected this exact operation' \
       'role=textbox name="Agent prompt".*enabled=true' \
       'role=button name="Send prompt".*enabled=true'
   fi

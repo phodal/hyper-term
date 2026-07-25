@@ -24,14 +24,16 @@ use hyper_term_drivers::{
     AgentHostRequest, AgentHostResponse, AgentSessionCapabilities, AgentThreadGoal,
     CodexAppServerClient, CodexAppServerConfig, CodexMcpServerConfig, DenoGenUiCompiler,
     DenoGenUiConfig, DriverState, ExternalRequestId, GenUiCompileRequest, LocalMcpServerConfig,
-    StructuredAgentClient, StructuredAgentProtocol, sha256_file, stage_codex_auth_file,
+    RemoteMcpServerConfig, StructuredAgentClient, StructuredAgentProtocol, sha256_file,
+    stage_codex_auth_file,
 };
 use hyper_term_protocol::{
     AcceptedGenUiArtifact, ArtifactId, BlockId, BlockKind, BlockPatch, GenUiArtifactCandidate,
     GenUiBugCapsule, GenUiBugCapsuleEnvironment, GenUiRuntimeTraceAppendRequest,
     GenUiRuntimeTraceProjection, LocalMcpServerRuntimeReceipt, LocalMcpToolCallReceipt,
     MessageRole, OperationAction, OperationCompletion, OperationId, OperationKind,
-    OperationOutcome, OperationState, PermissionDecision, RiskClass, TaskId, TerminalCommand,
+    OperationOutcome, OperationState, PermissionDecision, RemoteMcpServerRuntimeReceipt,
+    RemoteMcpToolCallReceipt, RiskClass, TaskId, TerminalCommand,
 };
 use hyper_term_sandbox::{IsolatedTaskTermination, LimaTaskRunner};
 use serde::Serialize;
@@ -72,9 +74,10 @@ use crate::workspace_diff::{
 };
 use crate::workspace_snapshot::{create_private_runtime_root, create_workspace_snapshot};
 use crate::{
-    AgentCapabilityPolicy, BrokeredMcpRuntimeConfig, DaemonError, DaemonState,
-    DenoGenUiMcpExecutorConfig, DenoMcpExecutorConfig, IsolatedAcceptancePreview,
-    IsolatedAcceptanceReview, LocalMcpRuntimeError, LocalMcpRuntimeManager, UnixServerHandle,
+    AgentCapabilityPolicy, BrokeredMcpRuntimeConfig, CredentialBroker, CredentialBrokerError,
+    DaemonError, DaemonState, DenoGenUiMcpExecutorConfig, DenoMcpExecutorConfig,
+    IsolatedAcceptancePreview, IsolatedAcceptanceReview, LocalMcpRuntimeError,
+    LocalMcpRuntimeManager, RemoteMcpRuntimeError, RemoteMcpRuntimeManager, UnixServerHandle,
     spawn_agent_capability_server_with_policy,
 };
 
@@ -152,12 +155,19 @@ pub struct AgentGatewayConfig {
     pub codex_auth_file: Option<PathBuf>,
     pub acp_providers: Vec<AcpAgentProviderConfig>,
     pub local_mcp_servers: Vec<LocalMcpServerConfig>,
+    pub remote_mcp: Option<AgentRemoteMcpConfig>,
     pub mcp_executable: Option<PathBuf>,
     pub genui_runtime: Option<AgentGenUiRuntimeConfig>,
     pub workbench_assets: Option<PathBuf>,
     pub debug_capsule: Option<GenUiBugCapsule>,
     pub tier2_runner: Option<LimaTaskRunner>,
     pub control_socket: PathBuf,
+}
+
+#[derive(Clone)]
+pub struct AgentRemoteMcpConfig {
+    pub servers: Vec<RemoteMcpServerConfig>,
+    pub credential_broker: CredentialBroker,
 }
 
 #[derive(Clone, Debug)]
@@ -184,6 +194,7 @@ impl AgentGatewayHandle {
 
     pub async fn shutdown(mut self) -> Result<(), AgentGatewayError> {
         self.runtime.local_mcp.close_all().await;
+        self.runtime.remote_mcp.close_all().await;
         self.runtime.close_all();
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
@@ -226,6 +237,8 @@ pub enum AgentGatewayError {
     InvalidAcpProvider(String),
     #[error("agent gateway local MCP runtime is invalid: {0}")]
     InvalidLocalMcpRuntime(String),
+    #[error("agent gateway remote MCP runtime is invalid: {0}")]
+    InvalidRemoteMcpRuntime(String),
     #[error("agent gateway I/O failed: {0}")]
     Io(#[from] std::io::Error),
     #[error("agent gateway task failed: {0}")]
@@ -236,6 +249,7 @@ pub enum AgentGatewayError {
 struct AgentGatewayRuntime {
     config: Arc<AgentGatewayConfig>,
     local_mcp: Arc<LocalMcpRuntimeManager>,
+    remote_mcp: Arc<RemoteMcpRuntimeManager>,
     sessions: Arc<Mutex<HashMap<u16, Arc<AgentSession>>>>,
     session_bindings: Arc<AgentSessionBindingStore>,
     preview_shell: Option<Arc<str>>,
@@ -520,12 +534,28 @@ pub async fn spawn_agent_gateway(
         )
         .map_err(|error| AgentGatewayError::InvalidLocalMcpRuntime(error.to_string()))?,
     );
+    let remote_mcp_config = config
+        .remote_mcp
+        .take()
+        .unwrap_or_else(|| AgentRemoteMcpConfig {
+            servers: Vec::new(),
+            credential_broker: CredentialBroker::default(),
+        });
+    let remote_mcp = Arc::new(
+        RemoteMcpRuntimeManager::new(
+            config.daemon.clone(),
+            remote_mcp_config.servers,
+            remote_mcp_config.credential_broker,
+        )
+        .map_err(|error| AgentGatewayError::InvalidRemoteMcpRuntime(error.to_string()))?,
+    );
 
     let listener = TcpListener::bind(config.bind).await?;
     let address = listener.local_addr()?;
     let runtime = AgentGatewayRuntime {
         config: Arc::new(config),
         local_mcp,
+        remote_mcp,
         sessions: Arc::new(Mutex::new(HashMap::new())),
         session_bindings,
         preview_shell,
@@ -566,6 +596,14 @@ pub async fn spawn_agent_gateway(
             get(local_mcp_status).post(propose_local_mcp_launch),
         )
         .route("/agent/session/mcp/call", post(propose_local_mcp_call))
+        .route(
+            "/agent/session/remote-mcp",
+            get(remote_mcp_status).post(propose_remote_mcp_connect),
+        )
+        .route(
+            "/agent/session/remote-mcp/call",
+            post(propose_remote_mcp_call),
+        )
         .route("/agent/session/tier2", get(tier2_results))
         .route("/agent/session/tier2/preview", post(preview_tier2_result))
         .route("/agent/session/tier2/review", post(propose_tier2_review))
@@ -698,6 +736,7 @@ enum AgentStreamError {
 #[derive(Debug)]
 enum StartError {
     Unavailable,
+    Containment(hyper_term_sandbox::NativeSandboxProviderStatus),
     ProviderMismatch,
     Capacity,
     Lock,
@@ -1650,10 +1689,85 @@ fn local_mcp_error_response(error: LocalMcpRuntimeError) -> Response {
         LocalMcpRuntimeError::DuplicateServer(_)
         | LocalMcpRuntimeError::Plan(_)
         | LocalMcpRuntimeError::Client(_)
+        | LocalMcpRuntimeError::Credential(_)
         | LocalMcpRuntimeError::Daemon(_)
         | LocalMcpRuntimeError::Lock => status_response(
             StatusCode::BAD_GATEWAY,
             "Local MCP runtime could not complete the operation safely",
+        ),
+    }
+}
+
+fn remote_mcp_operation_response(
+    operation: OperationRecord,
+    runtime: Option<RemoteMcpServerRuntimeReceipt>,
+    receipt: Option<RemoteMcpToolCallReceipt>,
+    result: Option<serde_json::Value>,
+) -> AgentRemoteMcpOperationResponse {
+    AgentRemoteMcpOperationResponse {
+        operation_id: operation.operation_id,
+        operation_revision: operation.revision,
+        state: operation.state,
+        runtime,
+        receipt,
+        result,
+    }
+}
+
+fn remote_mcp_error_response(error: RemoteMcpRuntimeError) -> Response {
+    match error {
+        RemoteMcpRuntimeError::UnknownServer | RemoteMcpRuntimeError::ServerNotActive => {
+            status_response(StatusCode::NOT_FOUND, "Remote MCP server is unavailable")
+        }
+        RemoteMcpRuntimeError::ServerAlreadyActive
+        | RemoteMcpRuntimeError::ServerBusy
+        | RemoteMcpRuntimeError::PendingConnectMissing
+        | RemoteMcpRuntimeError::PendingCallMissing => status_response(
+            StatusCode::CONFLICT,
+            "Remote MCP operation no longer matches the live runtime",
+        ),
+        RemoteMcpRuntimeError::UnsupportedDecision => status_response(
+            StatusCode::FORBIDDEN,
+            "Remote MCP supports only one-time permission decisions",
+        ),
+        RemoteMcpRuntimeError::BudgetExhausted => status_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Remote MCP interaction budget is exhausted",
+        ),
+        RemoteMcpRuntimeError::Credential(CredentialBrokerError::SecretUnavailable) => {
+            status_response(
+                StatusCode::FAILED_DEPENDENCY,
+                "Remote MCP credential is unavailable in the configured provider",
+            )
+        }
+        RemoteMcpRuntimeError::Credential(CredentialBrokerError::VersionMismatch) => {
+            status_response(
+                StatusCode::CONFLICT,
+                "Remote MCP credential version no longer matches the reviewed configuration",
+            )
+        }
+        RemoteMcpRuntimeError::Credential(
+            CredentialBrokerError::ProviderUnsupported
+            | CredentialBrokerError::ProviderFailed
+            | CredentialBrokerError::ProviderTimedOut
+            | CredentialBrokerError::ProviderIo(_),
+        )
+        | RemoteMcpRuntimeError::CredentialTask => status_response(
+            StatusCode::BAD_GATEWAY,
+            "Remote MCP credential provider could not complete the lookup safely",
+        ),
+        RemoteMcpRuntimeError::Tool(_) => status_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Remote MCP tool request is invalid or failed",
+        ),
+        RemoteMcpRuntimeError::DuplicateServer(_)
+        | RemoteMcpRuntimeError::Plan(_)
+        | RemoteMcpRuntimeError::Client(_)
+        | RemoteMcpRuntimeError::Credential(_)
+        | RemoteMcpRuntimeError::Daemon(_)
+        | RemoteMcpRuntimeError::Lock => status_response(
+            StatusCode::BAD_GATEWAY,
+            "Remote MCP runtime could not complete the operation safely",
         ),
     }
 }

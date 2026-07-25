@@ -172,6 +172,7 @@ test "Agent snapshot renders trusted operation and approval blocks" {
     try testing.expect(containsText(tree.root, "[0] forbidden"));
     try testing.expect(containsText(tree.root, "Allow unavailable until Rust can enforce"));
     try testing.expect(findByLabel(tree.root, "Pending Agent approval actions") != null);
+    try testing.expect(containsText(tree.root, "Decision controls"));
     try testing.expect(findByLabel(tree.root, "Agent prompt composer") != null);
     try testing.expect(findByLabel(tree.root, "Stop Agent turn") != null);
     const tokens = main.hyperTermTokens(&model);
@@ -686,6 +687,41 @@ test "brokered MCP approvals show canonical arguments and expose exact Allow onc
         "{\"operation_id\":\"44444444-4444-4444-8444-444444444444\",\"expected_revision\":3,\"approval_detail_digest\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"decision\":\"allow_once\"}",
         request.body,
     );
+}
+
+test "remote MCP approval exposes endpoint OAuth scope and opaque boundary" {
+    const terminal_url = "http://127.0.0.1:47437/?token=0123456789abcdef0123456789abcdef";
+    const agent_url = "http://127.0.0.1:55321/?token=abcdef0123456789abcdef0123456789";
+    var model = main.initialModelWithServices(terminal_url, agent_url);
+    var fx = main.Effects.init(testing.allocator);
+    defer fx.deinit();
+    fx.executor = .fake;
+
+    main.update(&model, .choose_agent, &fx);
+    model.session_slots[1].agent_connection = .ready;
+    model.agent_snapshot_in_flight_session_id = 2;
+    main.update(&model, .{ .agent_snapshot_received = .{
+        .key = main.agent_snapshot_effect_key_base + 2,
+        .status = 200,
+        .body =
+        \\{"status":"waiting_approval","error":null,"pending_operation_id":"45454545-4545-4545-8545-454545454545","document":{"blocks":[
+        \\  {"block_id":"00000000-0000-4000-8000-000000000061","block_revision":3,"kind":"operation","trust_class":"trusted_chrome","payload":{"type":"operation","operation_id":"45454545-4545-4545-8545-454545454545","kind":"remote_mcp_connect","summary":"Connect to reviewed remote MCP server docs","risk":"external_effect","state":"waiting_human"}},
+        \\  {"block_id":"00000000-0000-4000-8000-000000000062","block_revision":1,"kind":"approval","trust_class":"trusted_chrome","payload":{"type":"approval","operation_id":"45454545-4545-4545-8545-454545454545","operation_revision":3,"approval":{"detail":{"schema_version":1,"operation_id":"45454545-4545-4545-8545-454545454545","operation_revision":3,"action_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","action":{"type":"remote_mcp_connect","server_id":"docs","endpoint":"https://mcp.example.com/v1","endpoint_identity_digest":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","oauth_resource":"https://mcp.example.com/","auth_audience":"mcp-docs","requested_scopes":["tools.call"],"credential_binding_id":"docs-oauth","tool_call_budget":8,"output_budget_bytes":1048576,"wall_time_budget_ms":60000},"risk":"external_effect","effective_capabilities":["mcp.remote.connect"],"opaque_effect":false},"detail_digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"prompt":"Allow this exact operation once?","options":["allow_once","reject_once","cancelled"],"decision":null}}
+        \\]}}
+        ,
+    } }, &fx);
+
+    try testing.expectEqual(@as(usize, 2), model.agentBlocks().len);
+    try testing.expect(model.agentBlocks()[1].canAllowOnce());
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const tree = try buildTree(arena_state.allocator(), &model);
+    try testing.expect(containsText(tree.root, "Remote MCP connection"));
+    try testing.expect(containsText(tree.root, "https://mcp.example.com/v1"));
+    try testing.expect(containsText(tree.root, "Token audience: mcp-docs"));
+    try testing.expect(containsText(tree.root, "Scopes: tools.call"));
+    try testing.expect(containsText(tree.root, "Budgets: 8 tool calls"));
+    try testing.expect(containsText(tree.root, "redirects and transparent retries are disabled"));
 }
 
 test "reviewed Tier 2 workspace edits expose a compact exact approval" {

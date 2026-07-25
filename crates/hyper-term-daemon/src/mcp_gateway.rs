@@ -16,14 +16,15 @@ use hyper_term_drivers::{
     path_to_file_uri,
 };
 use hyper_term_protocol::{
-    BrokeredMcpToolExecution, ControlRequest, ControlResponse, DomainEvent, OperationId,
-    OperationOutcome, OperationState, PermissionDecision, TaskId, WireFrame,
+    AgentCapabilityEvent, AgentCapabilityFrame, AgentCapabilityRequest, AgentCapabilityRequestId,
+    AgentCapabilityResponse, BrokeredMcpToolExecution, OperationId, OperationOutcome,
+    OperationState, PermissionDecision, TaskId,
 };
 use serde_json::{Value, json};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::{ControlClient, ControlClientError};
+use crate::{AgentCapabilityClient, AgentCapabilityClientError};
 
 const AUTHORITY_TIMEOUT: Duration = Duration::from_secs(3);
 const AUTHORITY_EXECUTION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -182,13 +183,14 @@ impl<'a, W: Write> McpGateway<'a, W> {
     }
 
     fn propose_tool(&mut self, call: McpToolCall) -> Result<(), McpGatewayError> {
-        let task_id = self.task()?;
+        self.task()?;
         let response = authority_request(
             &self.socket,
-            ControlRequest::ProposeBrokeredMcpTool {
-                task_id,
+            AgentCapabilityRequest::ProposeTool {
+                connector_request_id: capability_request_id(&call.request_id),
                 tool_name: call.name.clone(),
                 arguments: call.arguments.clone(),
+                proposal_digest: call.proposal.payload_sha256.clone(),
             },
         );
         let response = match response {
@@ -202,11 +204,15 @@ impl<'a, W: Write> McpGateway<'a, W> {
             }
         };
         match response {
-            ControlResponse::OperationUpdated {
+            AgentCapabilityResponse::ProposalAccepted {
+                connector_request_id,
                 operation_id,
                 revision,
                 state: OperationState::WaitingHuman,
             } => {
+                if connector_request_id != capability_request_id(&call.request_id) {
+                    return Err(McpGatewayError::ConnectorRequestMismatch);
+                }
                 self.pending.insert(
                     operation_id,
                     PendingAuthorityCall {
@@ -218,7 +224,7 @@ impl<'a, W: Write> McpGateway<'a, W> {
                 );
                 Ok(())
             }
-            ControlResponse::Error { code, message } => {
+            AgentCapabilityResponse::Error { code, message } => {
                 let response = self.server.fail_tool(
                     &call.request_id,
                     format!("permission broker rejected the proposal ({code}): {message}"),
@@ -235,30 +241,49 @@ impl<'a, W: Write> McpGateway<'a, W> {
         }
     }
 
-    fn receive_authority(&mut self, response: ControlResponse) -> Result<(), McpGatewayError> {
-        let ControlResponse::Event { event } = response else {
+    fn receive_authority(
+        &mut self,
+        response: AgentCapabilityResponse,
+    ) -> Result<(), McpGatewayError> {
+        let AgentCapabilityResponse::Event { event } = response else {
             return Ok(());
         };
-        let Some(operation_id) = event.operation_id else {
-            return Ok(());
+        let operation_id = match &event {
+            AgentCapabilityEvent::PermissionDecided { operation_id, .. }
+            | AgentCapabilityEvent::OperationStateChanged { operation_id, .. } => *operation_id,
         };
         if !self.pending.contains_key(&operation_id) {
             return Ok(());
         }
-        match event.payload {
-            DomainEvent::PermissionDecided { decision, .. } => {
+        let connector_request_id = match &event {
+            AgentCapabilityEvent::PermissionDecided {
+                connector_request_id,
+                ..
+            }
+            | AgentCapabilityEvent::OperationStateChanged {
+                connector_request_id,
+                ..
+            } => connector_request_id,
+        };
+        if self.pending.get(&operation_id).is_none_or(|pending| {
+            capability_request_id(&pending.request_id) != *connector_request_id
+        }) {
+            return Err(McpGatewayError::ConnectorRequestMismatch);
+        }
+        match event {
+            AgentCapabilityEvent::PermissionDecided { decision, .. } => {
                 if let Some(pending) = self.pending.get_mut(&operation_id) {
                     pending.decision = Some(decision);
                 }
                 Ok(())
             }
-            DomainEvent::OperationStateChanged {
+            AgentCapabilityEvent::OperationStateChanged {
                 revision,
-                to: OperationState::Authorized,
+                state: OperationState::Authorized,
                 ..
             } => self.execute_authorized(operation_id, revision),
-            DomainEvent::OperationStateChanged {
-                to: OperationState::Cancelled,
+            AgentCapabilityEvent::OperationStateChanged {
+                state: OperationState::Cancelled,
                 ..
             } => self.reject_cancelled(operation_id),
             _ => Ok(()),
@@ -293,11 +318,11 @@ impl<'a, W: Write> McpGateway<'a, W> {
         else {
             return Err(McpGatewayError::AuthorizedOperationWasRejected);
         };
-        let task_id = self.task_id.ok_or(McpGatewayError::TaskMissing)?;
+        self.task_id.ok_or(McpGatewayError::TaskMissing)?;
         match authority_request(
             &self.socket,
-            ControlRequest::RunAuthorizedBrokeredMcpTool {
-                task_id,
+            AgentCapabilityRequest::RunAuthorizedTool {
+                connector_request_id: capability_request_id(&pending.request_id),
                 operation_id,
                 expected_revision: authorized_revision,
                 tool_name: call.name.clone(),
@@ -305,7 +330,16 @@ impl<'a, W: Write> McpGateway<'a, W> {
                 arguments: call.arguments.clone(),
             },
         )? {
-            ControlResponse::BrokeredMcpToolExecuted { execution } => {
+            AgentCapabilityResponse::ToolExecuted {
+                connector_request_id,
+                operation_id: executed_operation_id,
+                execution,
+            } => {
+                if connector_request_id != capability_request_id(&pending.request_id)
+                    || executed_operation_id != operation_id
+                {
+                    return Err(McpGatewayError::ConnectorRequestMismatch);
+                }
                 let result = McpToolResult {
                     text: execution.text,
                     structured_content: execution.structured_content,
@@ -315,7 +349,7 @@ impl<'a, W: Write> McpGateway<'a, W> {
                 self.pending.remove(&operation_id);
                 self.write_response(&response)
             }
-            ControlResponse::Error { code, message } => self.fail_authorized_call(
+            AgentCapabilityResponse::Error { code, message } => self.fail_authorized_call(
                 operation_id,
                 &pending.request_id,
                 format!("Rust authority could not run the tool ({code}): {message}"),
@@ -367,23 +401,7 @@ impl<'a, W: Write> McpGateway<'a, W> {
     }
 
     fn task(&mut self) -> Result<TaskId, McpGatewayError> {
-        if let Some(task_id) = self.task_id {
-            return Ok(task_id);
-        }
-        let task_id = match authority_request(
-            &self.socket,
-            ControlRequest::CreateTask {
-                title: "Agent MCP tools".into(),
-            },
-        )? {
-            ControlResponse::TaskCreated { task_id } => task_id,
-            ControlResponse::Error { code, message } => {
-                return Err(McpGatewayError::AuthorityRejected { code, message });
-            }
-            response => return Err(McpGatewayError::UnexpectedAuthorityResponse(response)),
-        };
-        self.task_id = Some(task_id);
-        Ok(task_id)
+        self.task_id.ok_or(McpGatewayError::TaskMissing)
     }
 
     fn write_response(&mut self, response: &Value) -> Result<(), McpGatewayError> {
@@ -461,24 +479,32 @@ struct PendingAuthorityCall {
 
 fn authority_request(
     socket: &Path,
-    request: ControlRequest,
-) -> Result<ControlResponse, McpGatewayError> {
+    request: AgentCapabilityRequest,
+) -> Result<AgentCapabilityResponse, McpGatewayError> {
     let request_timeout = authority_request_timeout(&request);
-    let mut client = ControlClient::connect(socket, AUTHORITY_TIMEOUT)?;
+    let mut client = AgentCapabilityClient::connect(socket, AUTHORITY_TIMEOUT)?;
     let response = client.request(request, request_timeout)?;
     match response {
-        ControlResponse::Error { code, message } => {
+        AgentCapabilityResponse::Error { code, message } => {
             Err(McpGatewayError::AuthorityRejected { code, message })
         }
         response => Ok(response),
     }
 }
 
-fn authority_request_timeout(request: &ControlRequest) -> Duration {
-    if matches!(request, ControlRequest::RunAuthorizedBrokeredMcpTool { .. }) {
+fn authority_request_timeout(request: &AgentCapabilityRequest) -> Duration {
+    if matches!(request, AgentCapabilityRequest::RunAuthorizedTool { .. }) {
         AUTHORITY_EXECUTION_TIMEOUT
     } else {
         AUTHORITY_TIMEOUT
+    }
+}
+
+fn capability_request_id(request_id: &ExternalRequestId) -> AgentCapabilityRequestId {
+    match request_id {
+        ExternalRequestId::String(value) => AgentCapabilityRequestId::String(value.clone()),
+        ExternalRequestId::Signed(value) => AgentCapabilityRequestId::Signed(*value),
+        ExternalRequestId::Unsigned(value) => AgentCapabilityRequestId::Unsigned(*value),
     }
 }
 
@@ -937,7 +963,7 @@ fn spawn_mcp_reader(
 }
 
 enum AuthorityEvent {
-    Response(Box<ControlResponse>),
+    Response(Box<AgentCapabilityResponse>),
     Failed(String),
 }
 
@@ -958,7 +984,7 @@ impl Drop for AuthorityObserver {
 fn spawn_authority_observer(
     socket: &Path,
 ) -> Result<(Receiver<AuthorityEvent>, AuthorityObserver), McpGatewayError> {
-    let mut client = ControlClient::connect(socket, AUTHORITY_TIMEOUT)?;
+    let mut client = AgentCapabilityClient::connect(socket, AUTHORITY_TIMEOUT)?;
     let (sender, receiver) = bounded(AUTHORITY_EVENT_CAPACITY);
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&stop);
@@ -967,7 +993,7 @@ fn spawn_authority_observer(
         .spawn(move || {
             while !thread_stop.load(Ordering::Acquire) {
                 match client.recv_timeout(Duration::from_millis(100)) {
-                    Ok(WireFrame::Response(response)) => {
+                    Ok(AgentCapabilityFrame::Response(response)) => {
                         if sender
                             .send(AuthorityEvent::Response(Box::new(response.response)))
                             .is_err()
@@ -975,7 +1001,7 @@ fn spawn_authority_observer(
                             break;
                         }
                     }
-                    Ok(_) | Err(ControlClientError::Timeout) => {}
+                    Ok(_) | Err(AgentCapabilityClientError::Timeout) => {}
                     Err(error) => {
                         let _ = sender.send(AuthorityEvent::Failed(error.to_string()));
                         break;
@@ -997,7 +1023,7 @@ pub enum McpGatewayError {
     #[error("MCP gateway I/O failed: {0}")]
     Io(#[from] std::io::Error),
     #[error(transparent)]
-    Control(#[from] ControlClientError),
+    Capability(#[from] AgentCapabilityClientError),
     #[error(transparent)]
     Driver(#[from] hyper_term_drivers::DriverError),
     #[error(transparent)]
@@ -1018,8 +1044,8 @@ pub enum McpGatewayError {
     InvalidDenoManifest,
     #[error("hyperd rejected the MCP operation ({code}): {message}")]
     AuthorityRejected { code: String, message: String },
-    #[error("hyperd returned an unexpected MCP response: {0:?}")]
-    UnexpectedAuthorityResponse(ControlResponse),
+    #[error("Agent capability response does not match the connector request")]
+    ConnectorRequestMismatch,
     #[error("MCP authority event referenced unknown operation {0}")]
     UnknownOperation(OperationId),
     #[error("MCP operation revision mismatch: expected {expected}, got {actual}")]
@@ -1038,8 +1064,8 @@ mod tests {
 
     #[test]
     fn authorized_tool_execution_uses_the_bounded_runtime_deadline() {
-        let request = ControlRequest::RunAuthorizedBrokeredMcpTool {
-            task_id: TaskId::new(),
+        let request = AgentCapabilityRequest::RunAuthorizedTool {
+            connector_request_id: AgentCapabilityRequestId::Unsigned(7),
             operation_id: OperationId::new(),
             expected_revision: 3,
             tool_name: "hyper_term.genui.compile".into(),

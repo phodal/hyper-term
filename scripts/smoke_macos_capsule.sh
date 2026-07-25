@@ -94,7 +94,9 @@ capsule_pid=$!
     'role=group name="Offline Bug Capsule"' \
     'replay only' \
     'Rust verified' \
-    'hyper-term-terminal-view.*url="zero://inline"' \
+    'hyper-term-terminal-view.*url="http://127.0.0.1:47437/' \
+    'hyper-term-terminal-view.*token=[0-9a-f]' \
+    'hyper-term-terminal-view.*tab=1' \
     'hyper-term-genui-view.*surface=capsule.*token=[0-9a-f]'
   native automate assert --absent \
     'error event=' \

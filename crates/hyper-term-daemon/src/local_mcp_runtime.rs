@@ -20,11 +20,13 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 use tokio::sync::Mutex as AsyncMutex;
 
+use crate::{CredentialBroker, CredentialBrokerError};
 use crate::{DaemonError, DaemonState};
 
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(10);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 const TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+const CREDENTIAL_LEASE_TTL: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct RegisteredLocalMcpServer {
@@ -38,6 +40,7 @@ pub struct RegisteredLocalMcpServer {
 pub struct LocalMcpRuntimeManager {
     daemon: DaemonState,
     state: Arc<Mutex<ManagerState>>,
+    credential_broker: CredentialBroker,
 }
 
 struct ManagerState {
@@ -72,6 +75,14 @@ impl LocalMcpRuntimeManager {
         daemon: DaemonState,
         configs: impl IntoIterator<Item = LocalMcpServerConfig>,
     ) -> Result<Self, LocalMcpRuntimeError> {
+        Self::new_with_credential_broker(daemon, configs, CredentialBroker::default())
+    }
+
+    pub fn new_with_credential_broker(
+        daemon: DaemonState,
+        configs: impl IntoIterator<Item = LocalMcpServerConfig>,
+        credential_broker: CredentialBroker,
+    ) -> Result<Self, LocalMcpRuntimeError> {
         let mut registered = BTreeMap::new();
         for config in configs {
             let prepared = prepare_local_mcp_server(config)?;
@@ -88,6 +99,7 @@ impl LocalMcpRuntimeManager {
                 pending_calls: HashMap::new(),
                 clients: HashMap::new(),
             })),
+            credential_broker,
         })
     }
 
@@ -190,10 +202,28 @@ impl LocalMcpRuntimeManager {
             }
         };
         let result: Result<LocalMcpServerRuntimeReceipt, LocalMcpRuntimeError> = async {
+            let credential_requirements = pending.prepared.credential_requirements().to_vec();
+            let credential_runtime_temp = pending.prepared.runtime_temp().to_path_buf();
             let authorized = authorize_local_mcp_server(pending.prepared, &dispatching)?;
-            let client =
-                ManagedLocalMcpClient::launch(authorized, LAUNCH_TIMEOUT, DISCOVERY_TIMEOUT)
-                    .await?;
+            let issued_at_ms = crate::now_ms()?;
+            let expires_at_ms = issued_at_ms.saturating_add(
+                u64::try_from(CREDENTIAL_LEASE_TTL.as_millis()).unwrap_or(u64::MAX),
+            );
+            let materialized = self.credential_broker.materialize_process_environment(
+                operation_id,
+                dispatching.revision,
+                issued_at_ms,
+                expires_at_ms,
+                &credential_runtime_temp,
+                &credential_requirements,
+            )?;
+            let client = ManagedLocalMcpClient::launch_materialized(
+                authorized,
+                materialized,
+                LAUNCH_TIMEOUT,
+                DISCOVERY_TIMEOUT,
+            )
+            .await?;
             let receipt = client.receipt().clone();
             self.daemon.record_local_mcp_server_runtime(
                 task_id,
@@ -216,6 +246,20 @@ impl LocalMcpRuntimeManager {
                         return Err(LocalMcpRuntimeError::ServerAlreadyActive);
                     }
                 }
+            }
+            if !credential_requirements.is_empty() {
+                let state = Arc::clone(&self.state);
+                let expiring_key = key.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(CREDENTIAL_LEASE_TTL).await;
+                    let client = state
+                        .lock()
+                        .ok()
+                        .and_then(|mut state| state.clients.remove(&expiring_key));
+                    if let Some(client) = client {
+                        let _ = client.lock().await.close(Duration::from_secs(2)).await;
+                    }
+                });
             }
             if let Err(error) = self.daemon.complete_operation(
                 task_id,
@@ -559,29 +603,40 @@ pub enum LocalMcpRuntimeError {
     Tool(#[from] LocalMcpToolCallError),
     #[error("local MCP authority update failed: {0}")]
     Daemon(#[from] DaemonError),
+    #[error("local MCP credential materialization failed: {0}")]
+    Credential(#[from] CredentialBrokerError),
 }
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use std::ffi::OsString;
     use std::fs;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
     use hyper_term_core::{ExecutionContextInputs, compile_execution_context};
     use hyper_term_drivers::sha256_file;
     use hyper_term_protocol::{
-        BindingLifetime, BindingScope, CollisionPolicy, EnvironmentBindingOrigin,
-        EnvironmentBindingSpec, EnvironmentClass, EnvironmentPlan, EnvironmentSource,
-        ExecutionContextSpec, ExecutionMode, LocalMcpCredentialScope, LocalMcpServerLifecycle,
-        OperationState, OverridePolicy, RuntimeEnvironmentSpec, SandboxEnforcement,
-        SandboxEnvironmentPolicy, SandboxFileSystemPolicy, SandboxLifetime, SandboxNetworkPolicy,
-        SandboxProcessPolicy, SandboxProfile, SandboxResourceLimits, WorkspaceContextSpec,
+        BindingLifetime, BindingScope, CollisionPolicy, CredentialExposure, CredentialRequirement,
+        EnvironmentBindingOrigin, EnvironmentBindingSpec, EnvironmentClass, EnvironmentPlan,
+        EnvironmentSource, ExecutionContextSpec, ExecutionMode, LocalMcpCredentialScope,
+        LocalMcpServerLifecycle, OperationState, OverridePolicy, RuntimeEnvironmentSpec,
+        SandboxEnforcement, SandboxEnvironmentPolicy, SandboxFileSystemPolicy, SandboxLifetime,
+        SandboxNetworkPolicy, SandboxPathAccess, SandboxPathRule, SandboxProcessPolicy,
+        SandboxProfile, SandboxResourceLimits, WorkspaceContextSpec,
     };
     use tempfile::TempDir;
 
     use super::*;
 
     fn fixture_config(temp: &TempDir) -> LocalMcpServerConfig {
+        fixture_config_with_credentials(temp, Vec::new())
+    }
+
+    fn fixture_config_with_credentials(
+        temp: &TempDir,
+        credentials: Vec<CredentialRequirement>,
+    ) -> LocalMcpServerConfig {
         let executable = PathBuf::from("/bin/sh").canonicalize().unwrap();
         let workspace = temp.path().join("workspace");
         let home = temp.path().join("home");
@@ -604,6 +659,10 @@ mod tests {
             .process
             .allowed_executables
             .push(PathBuf::from("/bin/bash").canonicalize().unwrap());
+        profile.filesystem.rules.push(SandboxPathRule {
+            path: scratch.canonicalize().unwrap(),
+            access: SandboxPathAccess::Read,
+        });
         let spec = ExecutionContextSpec {
             schema_version: hyper_term_protocol::EXECUTION_CONTEXT_SCHEMA_VERSION,
             context_id: "mcp:managed-fixture:1".into(),
@@ -636,12 +695,18 @@ mod tests {
                 }],
                 collision_policy: CollisionPolicy::Deny,
             },
-            credentials: Vec::new(),
+            credentials,
             sandbox: Some(profile),
         };
         let (execution_context, _) =
             compile_execution_context(&spec, &ExecutionContextInputs::default()).unwrap();
         let script = r#"
+if [ -n "${FIXTURE_SECRET_FILE:-}" ]; then
+  [ -f "$FIXTURE_SECRET_FILE" ] || { printf 'credential file missing\n' >&2; exit 71; }
+  fixture_secret=''
+  IFS= read -r fixture_secret < "$FIXTURE_SECRET_FILE" || [ -n "$fixture_secret" ] || { printf 'credential file unreadable\n' >&2; exit 72; }
+  [ "$fixture_secret" = "private-mcp-secret" ] || { printf 'credential value mismatch\n' >&2; exit 73; }
+fi
 printf 'managed fixture ready\n' >&2
 while IFS= read -r line; do
   case "$line" in
@@ -783,5 +848,81 @@ done
             daemon.operation(waiting.operation_id).unwrap().state,
             OperationState::Cancelled
         );
+    }
+
+    #[tokio::test]
+    async fn reviewed_private_file_credential_is_materialized_only_for_server_lifetime() {
+        let temp = TempDir::new().unwrap();
+        let secret_root = temp.path().join("secrets");
+        fs::create_dir_all(&secret_root).unwrap();
+        let source = secret_root.join("mcp-token");
+        fs::write(&source, "private-mcp-secret\n").unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+        let broker = CredentialBroker::default();
+        broker
+            .register(Arc::new(
+                crate::PrivateFileSecretProvider::new("fixture-files".into(), secret_root).unwrap(),
+            ))
+            .unwrap();
+        let requirement = CredentialRequirement {
+            binding_id: "fixture-token-file".into(),
+            reference: hyper_term_protocol::SecretReference {
+                provider_id: "fixture-files".into(),
+                secret_id: "mcp-token".into(),
+                version: None,
+            },
+            target_name: "FIXTURE_SECRET_FILE".into(),
+            audience: "managed_fixture".into(),
+            scope: BindingScope::ProcessTree,
+            lifetime: BindingLifetime::Server,
+            exposure: CredentialExposure::PrivateFile {
+                relative_path: "credentials/mcp-token".into(),
+            },
+        };
+        let config = fixture_config_with_credentials(&temp, vec![requirement]);
+        let target = config
+            .execution_context
+            .workspace
+            .runtime_temp
+            .join("credentials/mcp-token");
+        let daemon_state = temp.path().join("daemon-state");
+        let daemon = DaemonState::open(&daemon_state).unwrap();
+        let task_id = daemon.create_task("credentialed local MCP".into()).unwrap();
+        let manager =
+            LocalMcpRuntimeManager::new_with_credential_broker(daemon, [config], broker).unwrap();
+        assert!(!target.exists());
+
+        let launch = manager.propose_launch(task_id, "managed_fixture").unwrap();
+        assert!(!target.exists());
+        let receipt = manager
+            .resolve_launch(
+                task_id,
+                launch.operation_id,
+                launch.revision,
+                PermissionDecision::AllowOnce,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.credential_leases.len(), 1);
+        assert_eq!(
+            receipt.credential_leases[0].binding_id,
+            "fixture-token-file"
+        );
+        assert!(target.exists());
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let receipt_json = serde_json::to_string(&receipt).unwrap();
+        assert!(!receipt_json.contains("private-mcp-secret"));
+        assert!(
+            !fs::read_to_string(daemon_state.join("events.jsonl"))
+                .unwrap()
+                .contains("private-mcp-secret")
+        );
+
+        manager.close_task(task_id).await;
+        assert!(!target.exists());
     }
 }

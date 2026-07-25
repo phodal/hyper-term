@@ -1032,6 +1032,40 @@ fn projectApprovalDetail(view: *AgentBlockView, block: AgentBlockWire) void {
             "MCP server: {s}\nExecutable: {s}\nExecutable SHA-256: {s}\nArguments: {d} item(s) · SHA-256 {s}\nWorking directory: {s}",
             .{ server, executable, executable_digest, action.argument_count orelse return, arguments_digest, action.working_directory orelse "inherited" },
         ) catch return;
+    } else if (std.mem.eql(u8, action.type, "remote_mcp_connect")) {
+        const server = action.server_id orelse return;
+        const endpoint = action.endpoint orelse return;
+        const endpoint_digest = action.endpoint_identity_digest orelse return;
+        if (server.len == 0 or endpoint.len == 0 or action.requested_scopes.len > 32 or
+            !std.mem.startsWith(u8, endpoint, "https://") or !isContextDigest(endpoint_digest)) return;
+        writer.print(
+            "Remote MCP server: {s}\nHTTPS endpoint: {s}\nEndpoint identity SHA-256: {s}\nOAuth resource: {s}\nToken audience: {s}\nCredential binding: {s}\nBudgets: {d} tool calls · {d} output bytes · {d} ms\nScopes:",
+            .{
+                server,
+                endpoint,
+                endpoint_digest,
+                action.oauth_resource orelse "none",
+                action.auth_audience orelse "none",
+                action.credential_binding_id orelse "none",
+                action.tool_call_budget orelse return,
+                action.output_budget_bytes orelse return,
+                action.wall_time_budget_ms orelse return,
+            },
+        ) catch return;
+        if (action.requested_scopes.len == 0) writer.writeAll(" none") catch return else {
+            for (action.requested_scopes) |scope| writer.print(" {s}", .{scope}) catch return;
+        }
+        writer.writeAll("\nRemote service behavior is opaque; redirects and transparent retries are disabled.") catch return;
+    } else if (std.mem.eql(u8, action.type, "remote_mcp_tool")) {
+        const server = action.server_id orelse return;
+        const endpoint_digest = action.endpoint_identity_digest orelse return;
+        const tool = action.tool_name orelse return;
+        const arguments_digest = action.arguments_digest orelse return;
+        if (!isContextDigest(endpoint_digest) or !isContextDigest(arguments_digest)) return;
+        writer.print(
+            "Remote MCP server: {s}\nEndpoint identity SHA-256: {s}\nTool: {s}\nArguments SHA-256: {s}\nThe remote effect is opaque and will not be retried automatically.",
+            .{ server, endpoint_digest, tool, arguments_digest },
+        ) catch return;
     } else if (std.mem.eql(u8, action.type, "opaque")) {
         const kind = action.kind orelse return;
         const payload_digest = action.payload_digest orelse return;
@@ -1108,6 +1142,8 @@ fn operationKindLabel(value: ?std.json.Value) []const u8 {
     if (std.mem.eql(u8, raw, "file_edit")) return "Workspace edit";
     if (std.mem.eql(u8, raw, "agent_tool")) return "Agent tool";
     if (std.mem.eql(u8, raw, "mcp_tool")) return "MCP tool";
+    if (std.mem.eql(u8, raw, "remote_mcp_connect")) return "Remote MCP connection";
+    if (std.mem.eql(u8, raw, "remote_mcp_tool")) return "Remote MCP tool";
     if (std.mem.eql(u8, raw, "computer_use")) return "Computer Use";
     if (std.mem.eql(u8, raw, "artifact_build")) return "Artifact build";
     if (std.mem.eql(u8, raw, "shell")) return "Shell command";
@@ -1188,6 +1224,7 @@ pub fn resetAgentProjection(model: *Model, session_id: u8) void {
     model.agent_goal_in_flight_session_id = 0;
     model.agent_projection_session_id = session_id;
     clearAgentExecutionContext(model, session_id);
+    model.agent_remote_mcp.reset(session_id);
     model.agent_document_revision = 0;
     model.agent_stream_sequence = 0;
     model.agent_turn_status = .idle;

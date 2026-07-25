@@ -172,6 +172,34 @@ pub struct CredentialRequirement {
     pub audience: String,
     pub scope: BindingScope,
     pub lifetime: BindingLifetime,
+    pub exposure: CredentialExposure,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CredentialExposure {
+    Environment { name: String },
+    HttpHeader { name: String },
+    PrivateFile { relative_path: PathBuf },
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CredentialLeaseReceipt {
+    pub lease_id: String,
+    pub operation_id: crate::OperationId,
+    pub operation_revision: u64,
+    pub binding_id: String,
+    pub target_name: String,
+    pub provider_id: String,
+    pub secret_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_version: Option<String>,
+    pub audience: String,
+    pub scope: BindingScope,
+    pub lifetime: BindingLifetime,
+    pub exposure: CredentialExposure,
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

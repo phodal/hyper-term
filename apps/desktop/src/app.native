@@ -73,6 +73,9 @@
           <if test="{hasAgentExecutionContext}">
             <button size="sm" variant="ghost" icon="circle-dot" on-press="toggle_agent_execution_context" label="Inspect Agent execution context">{agentExecutionContextSummary}</button>
           </if>
+          <if test="{hasAgentRemoteMcp}">
+            <button size="sm" variant="ghost" icon="external-link" selected="{agentRemoteMcpPanelOpen}" on-press="toggle_agent_remote_mcp" label="Manage Remote MCP servers">{agentRemoteMcpSummary}</button>
+          </if>
           <if test="{hasAgentArtifactStatus}">
             <row gap="5" cross="center" label="Agent Artifact status">
               <icon name="file-text" width="11" height="11" foreground="text_muted" />

@@ -10,12 +10,13 @@ use hyper_term_drivers::{AgentSessionCapabilities, AgentSessionConfigValue, Agen
 use hyper_term_protocol::{
     AcceptedGenUiArtifact, ApprovalDetailDigest, ArtifactId, BlockDocument, EventEnvelope,
     LocalMcpServerRuntimeReceipt, LocalMcpToolCallReceipt, OperationId, OperationState,
-    PermissionDecision, TaskId,
+    PermissionDecision, RemoteMcpServerRuntimeReceipt, RemoteMcpToolCallReceipt, TaskId,
 };
 use hyper_term_sandbox::{IsolatedChange, IsolatedTaskTermination};
 use serde::{Deserialize, Serialize};
 
 use crate::local_mcp_runtime::RegisteredLocalMcpServer;
+use crate::remote_mcp_runtime::RegisteredRemoteMcpServer;
 use crate::workspace_diff::WorkspaceDiffHunk;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -338,6 +339,38 @@ pub(super) struct AgentLocalMcpOperationResponse {
     pub(super) runtime: Option<LocalMcpServerRuntimeReceipt>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) receipt: Option<LocalMcpToolCallReceipt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) result: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct AgentRemoteMcpConnectRequest {
+    pub(super) server_id: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct AgentRemoteMcpCallRequest {
+    pub(super) server_id: String,
+    pub(super) tool_name: String,
+    #[serde(default)]
+    pub(super) arguments: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Serialize)]
+pub(super) struct AgentRemoteMcpStatusResponse {
+    pub(super) registered: Vec<RegisteredRemoteMcpServer>,
+    pub(super) active: Vec<RemoteMcpServerRuntimeReceipt>,
+}
+
+#[derive(Serialize)]
+pub(super) struct AgentRemoteMcpOperationResponse {
+    pub(super) operation_id: OperationId,
+    pub(super) operation_revision: u64,
+    pub(super) state: OperationState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) runtime: Option<RemoteMcpServerRuntimeReceipt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) receipt: Option<RemoteMcpToolCallReceipt>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) result: Option<serde_json::Value>,
 }

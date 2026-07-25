@@ -55,6 +55,28 @@ pub enum ApprovalActionDetail {
         tool_contract_digest: McpToolContractDigest,
         arguments_digest: McpArgumentsDigest,
     },
+    RemoteMcpConnect {
+        server_id: String,
+        endpoint: String,
+        endpoint_identity_digest: McpRuntimeIdentityDigest,
+        oauth_resource: Option<String>,
+        auth_audience: Option<String>,
+        #[serde(default)]
+        requested_scopes: Vec<String>,
+        credential_binding_id: Option<String>,
+        tool_call_budget: u16,
+        output_budget_bytes: u64,
+        wall_time_budget_ms: u64,
+    },
+    RemoteMcpTool {
+        server_id: String,
+        endpoint_identity_digest: McpRuntimeIdentityDigest,
+        tool_name: String,
+        runtime_identity_digest: McpRuntimeIdentityDigest,
+        catalog_digest: McpCatalogDigest,
+        tool_contract_digest: McpToolContractDigest,
+        arguments_digest: McpArgumentsDigest,
+    },
     BrokeredMcpTool {
         server_id: String,
         tool_name: String,

@@ -32,6 +32,12 @@ pub(crate) fn validate_action_kind(
         (OperationKind::McpTool, OperationAction::BrokeredMcpToolCall { call }) => {
             return validate_brokered_mcp_tool_call(call);
         }
+        (OperationKind::RemoteMcpConnect, OperationAction::RemoteMcpConnect { connect }) => {
+            return crate::validate_remote_mcp_connect(connect);
+        }
+        (OperationKind::RemoteMcpTool, OperationAction::RemoteMcpToolCall { call }) => {
+            return crate::validate_remote_mcp_tool_call(call);
+        }
         (
             OperationKind::McpTool
             | OperationKind::FileEdit
@@ -174,6 +180,30 @@ pub(crate) fn bound_approval_detail(
         },
         OperationAction::McpToolCall { call } => ApprovalActionDetail::McpTool {
             server_id: call.server_id.clone(),
+            tool_name: call.tool_name.clone(),
+            runtime_identity_digest: call.runtime_identity_digest.clone(),
+            catalog_digest: call.catalog_digest.clone(),
+            tool_contract_digest: call.tool_contract_digest.clone(),
+            arguments_digest: call.arguments_digest.clone(),
+        },
+        OperationAction::RemoteMcpConnect { connect } => ApprovalActionDetail::RemoteMcpConnect {
+            server_id: connect.server_id.clone(),
+            endpoint: connect.endpoint.clone(),
+            endpoint_identity_digest: connect.endpoint_identity_digest.clone(),
+            oauth_resource: connect.oauth_resource.clone(),
+            auth_audience: connect.auth_audience.clone(),
+            requested_scopes: connect.requested_scopes.clone(),
+            credential_binding_id: connect
+                .credential_binding
+                .as_ref()
+                .map(|binding| binding.binding_id.clone()),
+            tool_call_budget: connect.interaction_budget.tool_calls_remaining,
+            output_budget_bytes: connect.interaction_budget.output_bytes_remaining,
+            wall_time_budget_ms: connect.interaction_budget.wall_time_ms_remaining,
+        },
+        OperationAction::RemoteMcpToolCall { call } => ApprovalActionDetail::RemoteMcpTool {
+            server_id: call.server_id.clone(),
+            endpoint_identity_digest: call.endpoint_identity_digest.clone(),
             tool_name: call.tool_name.clone(),
             runtime_identity_digest: call.runtime_identity_digest.clone(),
             catalog_digest: call.catalog_digest.clone(),

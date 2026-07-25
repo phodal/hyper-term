@@ -25,13 +25,17 @@ impl AgentGatewayRuntime {
         // the read-only readiness gate. Library callers that intentionally do
         // not stage credentials may still let app-server negotiate its own
         // authentication. ACP registrations always use the explicit provider
-        // readiness contract.
+        // readiness contract. Containment is never optional: every known
+        // provider must pass that gate even when authentication is negotiated
+        // by the provider after launch.
         let enforce_readiness = provider_id != "codex" || self.config.codex_auth_file.is_some();
-        if enforce_readiness
-            && let Some(status) = probe_known_agent_provider(&self.config, provider_id)
-            && !status.usable()
-        {
-            return Err(StartError::Unavailable);
+        if let Some(status) = probe_known_agent_provider(&self.config, provider_id) {
+            if !status.containment_status.is_ready() {
+                return Err(StartError::Containment(status.containment_status));
+            }
+            if enforce_readiness && !status.usable() {
+                return Err(StartError::Unavailable);
+            }
         }
         let restored_task_id = self
             .session_bindings

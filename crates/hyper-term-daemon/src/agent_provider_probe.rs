@@ -6,6 +6,10 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use hyper_term_protocol::SandboxBackendKind;
+use hyper_term_sandbox::{
+    NativeSandboxCapabilities, NativeSandboxProviderStatus, native_sandbox_capabilities,
+};
 use serde::Serialize;
 
 const PROVIDER_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -34,6 +38,8 @@ pub enum AgentProviderReadiness {
 #[serde(rename_all = "snake_case")]
 pub enum AgentProviderContainment {
     NativeSeatbelt,
+    LinuxBubblewrap,
+    Unsupported,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -42,23 +48,39 @@ pub struct AgentProviderStatus {
     pub protocol: String,
     pub readiness: AgentProviderReadiness,
     pub containment: AgentProviderContainment,
+    pub containment_status: NativeSandboxProviderStatus,
 }
 
 impl AgentProviderStatus {
-    fn new(id: &str, protocol: &str, readiness: AgentProviderReadiness) -> Self {
+    fn new(
+        id: &str,
+        protocol: &str,
+        readiness: AgentProviderReadiness,
+        sandbox: NativeSandboxCapabilities,
+    ) -> Self {
         Self {
             id: id.into(),
             protocol: protocol.into(),
             readiness,
-            containment: AgentProviderContainment::NativeSeatbelt,
+            containment: native_provider_containment(sandbox),
+            containment_status: sandbox.provider_status,
         }
     }
 
     pub fn usable(&self) -> bool {
-        matches!(
-            self.readiness,
-            AgentProviderReadiness::Authenticated | AgentProviderReadiness::Available
-        )
+        self.containment_status.is_ready()
+            && matches!(
+                self.readiness,
+                AgentProviderReadiness::Authenticated | AgentProviderReadiness::Available
+            )
+    }
+}
+
+fn native_provider_containment(sandbox: NativeSandboxCapabilities) -> AgentProviderContainment {
+    match sandbox.backend {
+        Some(SandboxBackendKind::MacOsSeatbelt) => AgentProviderContainment::NativeSeatbelt,
+        Some(SandboxBackendKind::LinuxBubblewrap) => AgentProviderContainment::LinuxBubblewrap,
+        _ => AgentProviderContainment::Unsupported,
     }
 }
 
@@ -78,6 +100,9 @@ enum ProviderProbeOutcome {
 pub(crate) fn probe_agent_provider_statuses(
     config: AgentProviderProbeConfig<'_>,
 ) -> Vec<AgentProviderStatus> {
+    // Probe exactly once for this inventory refresh, then attach the same
+    // host capability evidence to every provider returned in the snapshot.
+    let sandbox = native_sandbox_capabilities();
     let codex_readiness = config
         .codex_executable
         .map(|executable| probe_authentication(&config, executable, &["login", "status"], true))
@@ -88,6 +113,7 @@ pub(crate) fn probe_agent_provider_statuses(
             "codex",
             "codex-app-server-v2",
             codex_readiness,
+            sandbox,
         ));
     }
     for provider in config.acp_providers {
@@ -117,6 +143,7 @@ pub(crate) fn probe_agent_provider_statuses(
             &provider.provider_id,
             "acp-v1",
             readiness,
+            sandbox,
         ));
     }
     statuses
@@ -295,6 +322,40 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+
+    #[test]
+    fn provider_with_unqualified_containment_is_not_usable_or_hidden() {
+        let status = AgentProviderStatus::new(
+            "codex",
+            "codex-app-server-v2",
+            AgentProviderReadiness::Authenticated,
+            NativeSandboxCapabilities {
+                backend: Some(SandboxBackendKind::LinuxBubblewrap),
+                offline_ready: true,
+                provider_status: NativeSandboxProviderStatus::ProxyOnlyUnsupported,
+            },
+        );
+
+        assert!(!status.usable());
+        assert_eq!(
+            status.containment,
+            AgentProviderContainment::LinuxBubblewrap
+        );
+        assert_eq!(
+            status.containment_status,
+            NativeSandboxProviderStatus::ProxyOnlyUnsupported
+        );
+        assert_eq!(
+            serde_json::to_value(&status).expect("provider status"),
+            serde_json::json!({
+                "id": "codex",
+                "protocol": "codex-app-server-v2",
+                "readiness": "authenticated",
+                "containment": "linux_bubblewrap",
+                "containment_status": "proxy_only_unsupported"
+            })
+        );
+    }
 
     #[test]
     fn provider_probe_timeout_reaps_its_process_group() {

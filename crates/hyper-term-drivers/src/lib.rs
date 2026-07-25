@@ -14,6 +14,7 @@ mod execution_context;
 mod mcp;
 mod mcp_client;
 mod process;
+mod remote_mcp_client;
 mod structured_agent;
 
 pub use acp::*;
@@ -26,4 +27,5 @@ pub use deno_lsp::*;
 pub use mcp::*;
 pub use mcp_client::*;
 pub use process::*;
+pub use remote_mcp_client::*;
 pub use structured_agent::*;

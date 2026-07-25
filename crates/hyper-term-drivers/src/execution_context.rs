@@ -6,11 +6,11 @@ use hyper_term_core::{
     ExecutionContextInputs, classify_environment_name, compile_execution_context,
 };
 use hyper_term_protocol::{
-    BindingLifetime, BindingScope, CollisionPolicy, ContextReceipt, CredentialRequirement,
-    EXECUTION_CONTEXT_SCHEMA_VERSION, EnvironmentBindingOrigin, EnvironmentBindingSpec,
-    EnvironmentPlan, EnvironmentSource, ExecutionContextSpec, ExecutionMode, OverridePolicy,
-    ResolvedExecutionContext, RuntimeEnvironmentSpec, SandboxProfile, SecretReference,
-    WorkspaceContextSpec,
+    BindingLifetime, BindingScope, CollisionPolicy, ContextReceipt, CredentialExposure,
+    CredentialRequirement, EXECUTION_CONTEXT_SCHEMA_VERSION, EnvironmentBindingOrigin,
+    EnvironmentBindingSpec, EnvironmentPlan, EnvironmentSource, ExecutionContextSpec,
+    ExecutionMode, OverridePolicy, ResolvedExecutionContext, RuntimeEnvironmentSpec,
+    SandboxProfile, SecretReference, WorkspaceContextSpec,
 };
 use uuid::Uuid;
 
@@ -103,6 +103,9 @@ pub(crate) fn compile_agent_execution_context(
             audience: managed_proxy_url.into(),
             scope: BindingScope::ProcessTree,
             lifetime: BindingLifetime::Task,
+            exposure: CredentialExposure::Environment {
+                name: "HTTPS_PROXY".into(),
+            },
         })
         .chain(
             credential_bindings
@@ -118,6 +121,9 @@ pub(crate) fn compile_agent_execution_context(
                     audience: binding.audience.clone(),
                     scope: BindingScope::ProcessTree,
                     lifetime: BindingLifetime::Task,
+                    exposure: CredentialExposure::Environment {
+                        name: binding.target_name.clone(),
+                    },
                 }),
         )
         .collect(),

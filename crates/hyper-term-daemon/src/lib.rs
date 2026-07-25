@@ -25,16 +25,17 @@ use hyper_term_protocol::{
     GenUiArtifactCandidate, InputLeaseId, LocalMcpServerRuntimeReceipt, LocalMcpToolCall,
     LocalMcpToolCallReceipt, MessageRole, NewEvent, OperationAction, OperationCompletion,
     OperationId, OperationKind, OperationOutcome, OperationState, PROTOCOL_VERSION,
-    PermissionDecision, RequestId, RiskClass, SandboxEnforcement, SandboxEnvironmentPolicy,
-    SandboxFileSystemPolicy, SandboxLeaseId, SandboxLifetime, SandboxNetworkPolicy, SandboxOutcome,
-    SandboxPathAccess, SandboxPathRule, SandboxProcessPolicy, SandboxReceipt,
-    SandboxResourceLimits, TaskId, TerminalDataFrame, TerminalId, TerminalInputFrame, TerminalSize,
-    TerminalSnapshotFrame, WireError, WireFrame, read_frame, write_frame,
+    PermissionDecision, RemoteMcpServerRuntimeReceipt, RemoteMcpToolCallReceipt, RequestId,
+    RiskClass, SandboxEnforcement, SandboxEnvironmentPolicy, SandboxFileSystemPolicy,
+    SandboxLeaseId, SandboxLifetime, SandboxNetworkPolicy, SandboxOutcome, SandboxPathAccess,
+    SandboxPathRule, SandboxProcessPolicy, SandboxReceipt, SandboxResourceLimits, TaskId,
+    TerminalDataFrame, TerminalId, TerminalInputFrame, TerminalSize, TerminalSnapshotFrame,
+    WireError, WireFrame, read_frame, write_frame,
 };
 use hyper_term_sandbox::{
     IsolatedTaskReceipt, IsolatedTaskRequest, IsolatedTaskTermination, IsolatedWorktreeError,
     IsolatedWorktreeManager, IsolatedWorktreeRequest, LimaIsolatedTaskLauncher, LimaRunnerError,
-    LimaTaskRunner, MacOsSeatbeltLauncher,
+    LimaTaskRunner, NativeSandboxLauncher, native_runtime_read_paths,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -44,6 +45,8 @@ use uuid::Uuid;
 mod acp_provider_home;
 #[cfg(unix)]
 mod agent_capability;
+#[cfg(unix)]
+mod agent_capability_client;
 mod agent_gateway;
 mod agent_provider_probe;
 mod agent_session_store;
@@ -59,17 +62,22 @@ mod claude_credentials;
 #[cfg(unix)]
 mod client;
 mod copilot_credentials;
+mod credential_broker;
 mod daemon_isolated;
 mod daemon_terminal;
 mod daemon_validation;
 mod editor_lsp;
 mod isolated_result_store;
+mod linux_secret_service;
 mod local_mcp_runtime;
+mod macos_keychain;
 #[cfg(unix)]
 mod mcp_gateway;
 mod network_proxy;
 mod operation_execution_context;
 mod private_fs;
+mod remote_mcp_config;
+mod remote_mcp_runtime;
 #[cfg(unix)]
 mod state_root_lock;
 mod web_gateway;
@@ -103,20 +111,34 @@ pub use isolated_result_store::{
 
 #[cfg(unix)]
 pub use agent_capability::AgentCapabilityPolicy;
+#[cfg(unix)]
+pub use agent_capability_client::{AgentCapabilityClient, AgentCapabilityClientError};
 pub use agent_gateway::{
     AcpAgentProviderConfig, AgentGatewayConfig, AgentGatewayError, AgentGatewayHandle,
     AgentGenUiRuntimeConfig, AgentProviderContainment, AgentProviderReadiness, AgentProviderStatus,
-    probe_agent_provider_statuses, spawn_agent_gateway,
+    AgentRemoteMcpConfig, probe_agent_provider_statuses, spawn_agent_gateway,
 };
 #[cfg(unix)]
 pub use client::{ControlClient, ControlClientError};
+pub use credential_broker::{
+    CredentialBroker, CredentialBrokerError, HostEnvironmentSecretProvider,
+    PrivateFileSecretProvider, ResolvedSecret, SecretProvider,
+};
+pub use linux_secret_service::{LinuxSecretServiceItem, LinuxSecretServiceSecretProvider};
 pub use local_mcp_runtime::{
     LocalMcpRuntimeError, LocalMcpRuntimeManager, RegisteredLocalMcpServer,
 };
+pub use macos_keychain::{MacosKeychainItem, MacosKeychainSecretProvider};
 #[cfg(unix)]
 pub use mcp_gateway::{
     BrokeredMcpRuntimeConfig, DenoGenUiMcpExecutorConfig, DenoMcpExecutorConfig, McpGatewayError,
     McpStdioConfig, run_mcp_stdio,
+};
+pub use remote_mcp_config::{
+    RemoteMcpHostConfigError, RemoteMcpHostConfiguration, load_remote_mcp_host_config,
+};
+pub use remote_mcp_runtime::{
+    RegisteredRemoteMcpServer, RemoteMcpRuntimeError, RemoteMcpRuntimeManager,
 };
 pub use web_gateway::{
     DESKTOP_WORKSPACE_STATE_FILE, DesktopSessionSnapshot, DesktopWorkspaceSnapshot,
@@ -235,7 +257,7 @@ struct InputLease {
 
 impl DaemonState {
     pub fn open(state_directory: impl AsRef<Path>) -> Result<Self, DaemonError> {
-        Self::open_with_sandbox_launcher(state_directory, Arc::new(MacOsSeatbeltLauncher))
+        Self::open_with_sandbox_launcher(state_directory, Arc::new(NativeSandboxLauncher))
     }
 
     fn open_with_sandbox_launcher(
@@ -468,6 +490,13 @@ impl DaemonState {
         if operation.kind != OperationKind::McpServerLaunch || &receipt.launch != launch {
             return Err(DaemonError::InvalidLocalMcpRuntimeReceipt);
         }
+        if receipt.credential_leases.iter().any(|lease| {
+            lease.operation_id != operation_id
+                || lease.operation_revision != expected_revision
+                || lease.issued_at_ms >= lease.expires_at_ms
+        }) {
+            return Err(DaemonError::InvalidLocalMcpRuntimeReceipt);
+        }
         validate_local_mcp_runtime_receipt(&receipt)?;
         let proposal_event_id = {
             let authority = lock(&self.inner.authority)?;
@@ -626,6 +655,205 @@ impl DaemonState {
                 event.task_id == task_id
                     && event.operation_id == Some(operation_id)
                     && matches!(event.payload, DomainEvent::LocalMcpToolCallRecorded { .. })
+            })
+            .cloned())
+    }
+
+    pub fn record_remote_mcp_server_runtime(
+        &self,
+        task_id: TaskId,
+        operation_id: OperationId,
+        expected_revision: u64,
+        receipt: RemoteMcpServerRuntimeReceipt,
+    ) -> Result<(), DaemonError> {
+        let operation = self.operation(operation_id)?;
+        validate_operation_scope(&operation, task_id, expected_revision)?;
+        if operation.state != OperationState::Dispatching {
+            return Err(DaemonError::OperationNotDispatching(operation.state));
+        }
+        let OperationAction::RemoteMcpConnect { connect } = &operation.action else {
+            return Err(DaemonError::InvalidRemoteMcpRuntimeReceipt);
+        };
+        if operation.kind != OperationKind::RemoteMcpConnect || receipt.connect != **connect {
+            return Err(DaemonError::InvalidRemoteMcpRuntimeReceipt);
+        }
+        if receipt.credential_leases.iter().any(|lease| {
+            lease.operation_id != operation_id
+                || lease.operation_revision != expected_revision
+                || lease.issued_at_ms >= lease.expires_at_ms
+                || connect.auth_audience.as_deref() != Some(lease.audience.as_str())
+                || !matches!(
+                    &lease.exposure,
+                    hyper_term_protocol::CredentialExposure::HttpHeader { name }
+                        if name.eq_ignore_ascii_case("authorization")
+                )
+        }) || hyper_term_drivers::validate_remote_mcp_runtime_receipt(&receipt).is_err()
+        {
+            return Err(DaemonError::InvalidRemoteMcpRuntimeReceipt);
+        }
+        let proposal_event_id = {
+            let authority = lock(&self.inner.authority)?;
+            if authority.journal.all().iter().any(|event| {
+                event.task_id == task_id
+                    && event.operation_id == Some(operation_id)
+                    && matches!(
+                        event.payload,
+                        DomainEvent::RemoteMcpServerRuntimeRecorded { .. }
+                    )
+            }) {
+                return Err(DaemonError::InvalidRemoteMcpRuntimeReceipt);
+            }
+            authority
+                .journal
+                .all()
+                .iter()
+                .find(|event| {
+                    event.task_id == task_id
+                        && event.operation_id == Some(operation_id)
+                        && matches!(event.payload, DomainEvent::OperationProposed { .. })
+                })
+                .map(|event| event.event_id)
+                .ok_or(DaemonError::OperationNotFound(operation_id))?
+        };
+        self.record(NewEvent {
+            task_id,
+            run_id: None,
+            operation_id: Some(operation_id),
+            causation_id: Some(proposal_event_id),
+            correlation_id: Some(proposal_event_id),
+            payload: DomainEvent::RemoteMcpServerRuntimeRecorded {
+                receipt: Box::new(receipt),
+            },
+        })
+    }
+
+    pub fn remote_mcp_server_runtime_event(
+        &self,
+        task_id: TaskId,
+        operation_id: OperationId,
+    ) -> Result<Option<EventEnvelope>, DaemonError> {
+        let operation = self.operation(operation_id)?;
+        if operation.task_id != task_id {
+            return Err(DaemonError::OperationTaskMismatch {
+                expected: operation.task_id,
+                actual: task_id,
+            });
+        }
+        let authority = lock(&self.inner.authority)?;
+        Ok(authority
+            .journal
+            .all()
+            .iter()
+            .rev()
+            .find(|event| {
+                event.task_id == task_id
+                    && event.operation_id == Some(operation_id)
+                    && matches!(
+                        event.payload,
+                        DomainEvent::RemoteMcpServerRuntimeRecorded { .. }
+                    )
+            })
+            .cloned())
+    }
+
+    pub fn record_remote_mcp_tool_call(
+        &self,
+        task_id: TaskId,
+        operation_id: OperationId,
+        expected_revision: u64,
+        receipt: RemoteMcpToolCallReceipt,
+    ) -> Result<(), DaemonError> {
+        let operation = self.operation(operation_id)?;
+        validate_operation_scope(&operation, task_id, expected_revision)?;
+        if operation.state != OperationState::Dispatching {
+            return Err(DaemonError::OperationNotDispatching(operation.state));
+        }
+        let OperationAction::RemoteMcpToolCall { call } = &operation.action else {
+            return Err(DaemonError::InvalidRemoteMcpToolCallReceipt);
+        };
+        if operation.kind != OperationKind::RemoteMcpTool
+            || &receipt.call != call
+            || hyper_term_drivers::validate_remote_mcp_tool_call_receipt(&receipt).is_err()
+        {
+            return Err(DaemonError::InvalidRemoteMcpToolCallReceipt);
+        }
+        let (proposal_event_id, runtime_event_id) = {
+            let authority = lock(&self.inner.authority)?;
+            if authority.journal.all().iter().any(|event| {
+                event.task_id == task_id
+                    && event.operation_id == Some(operation_id)
+                    && matches!(event.payload, DomainEvent::RemoteMcpToolCallRecorded { .. })
+            }) {
+                return Err(DaemonError::InvalidRemoteMcpToolCallReceipt);
+            }
+            let proposal_event_id = authority
+                .journal
+                .all()
+                .iter()
+                .find(|event| {
+                    event.task_id == task_id
+                        && event.operation_id == Some(operation_id)
+                        && matches!(event.payload, DomainEvent::OperationProposed { .. })
+                })
+                .map(|event| event.event_id)
+                .ok_or(DaemonError::OperationNotFound(operation_id))?;
+            let runtime_event_id = authority
+                .journal
+                .all()
+                .iter()
+                .rev()
+                .find_map(|event| match &event.payload {
+                    DomainEvent::RemoteMcpServerRuntimeRecorded { receipt: runtime }
+                        if event.task_id == task_id
+                            && runtime.connect.server_id == call.server_id
+                            && runtime.connect.endpoint_identity_digest
+                                == call.endpoint_identity_digest
+                            && runtime.runtime_identity_digest == call.runtime_identity_digest
+                            && runtime.catalog_digest == call.catalog_digest
+                            && runtime.tools.iter().any(|tool| {
+                                tool.name == call.tool_name
+                                    && tool.contract_digest == call.tool_contract_digest
+                            }) =>
+                    {
+                        Some(event.event_id)
+                    }
+                    _ => None,
+                })
+                .ok_or(DaemonError::RemoteMcpRuntimeNotRecorded)?;
+            (proposal_event_id, runtime_event_id)
+        };
+        self.record(NewEvent {
+            task_id,
+            run_id: None,
+            operation_id: Some(operation_id),
+            causation_id: Some(proposal_event_id),
+            correlation_id: Some(runtime_event_id),
+            payload: DomainEvent::RemoteMcpToolCallRecorded { receipt },
+        })
+    }
+
+    pub fn remote_mcp_tool_call_event(
+        &self,
+        task_id: TaskId,
+        operation_id: OperationId,
+    ) -> Result<Option<EventEnvelope>, DaemonError> {
+        let operation = self.operation(operation_id)?;
+        if operation.task_id != task_id {
+            return Err(DaemonError::OperationTaskMismatch {
+                expected: operation.task_id,
+                actual: task_id,
+            });
+        }
+        let authority = lock(&self.inner.authority)?;
+        Ok(authority
+            .journal
+            .all()
+            .iter()
+            .rev()
+            .find(|event| {
+                event.task_id == task_id
+                    && event.operation_id == Some(operation_id)
+                    && matches!(event.payload, DomainEvent::RemoteMcpToolCallRecorded { .. })
             })
             .cloned())
     }
@@ -851,10 +1079,8 @@ impl DaemonState {
         let scratch_directory = fs::canonicalize(scratch_directory)?;
 
         let result = (|| {
-            let mut rules = ["/System", "/usr", "/bin", "/sbin", "/Library"]
+            let mut rules = native_runtime_read_paths()
                 .into_iter()
-                .map(PathBuf::from)
-                .filter(|path| path.exists())
                 .map(|path| SandboxPathRule {
                     path,
                     access: SandboxPathAccess::Read,
@@ -1039,6 +1265,8 @@ impl DaemonState {
             OperationAction::Opaque { .. }
                 | OperationAction::McpServerLaunch { .. }
                 | OperationAction::McpToolCall { .. }
+                | OperationAction::RemoteMcpConnect { .. }
+                | OperationAction::RemoteMcpToolCall { .. }
                 | OperationAction::BrokeredMcpToolCall { .. }
         ) {
             return Err(DaemonError::GenericDispatchRequiresOpaqueAction);
@@ -1070,6 +1298,8 @@ impl DaemonState {
             OperationAction::Opaque { .. }
                 | OperationAction::McpServerLaunch { .. }
                 | OperationAction::McpToolCall { .. }
+                | OperationAction::RemoteMcpConnect { .. }
+                | OperationAction::RemoteMcpToolCall { .. }
                 | OperationAction::BrokeredMcpToolCall { .. }
         ) {
             return Err(DaemonError::GenericDispatchRequiresOpaqueAction);
@@ -1457,6 +1687,16 @@ pub enum DaemonError {
     InvalidLocalMcpToolCall,
     #[error("local MCP tool call receipt is invalid")]
     InvalidLocalMcpToolCallReceipt,
+    #[error("remote MCP connection identity is invalid")]
+    InvalidRemoteMcpConnect,
+    #[error("remote MCP runtime receipt is invalid")]
+    InvalidRemoteMcpRuntimeReceipt,
+    #[error("remote MCP tool call identity is invalid")]
+    InvalidRemoteMcpToolCall,
+    #[error("remote MCP tool call receipt is invalid")]
+    InvalidRemoteMcpToolCallReceipt,
+    #[error("the negotiated remote MCP runtime for this call is not recorded")]
+    RemoteMcpRuntimeNotRecorded,
     #[error("brokered MCP runtime failed: {0}")]
     BrokeredMcpRuntime(String),
     #[error("task {0} already has a brokered MCP runtime")]
@@ -1473,6 +1713,10 @@ pub enum DaemonError {
     BrokeredMcpReplayMismatch,
     #[error("Agent MCP capability policy is invalid or unbounded")]
     InvalidAgentCapabilityPolicy,
+    #[error("Agent MCP capability request does not match its bound proposal")]
+    AgentCapabilityBindingMismatch,
+    #[error("Agent MCP capability state is unavailable")]
+    AgentCapabilityStatePoisoned,
     #[error("the negotiated local MCP runtime for this call is not recorded")]
     LocalMcpRuntimeNotRecorded,
     #[error("terminal dispatch only supports an exact shell action")]
@@ -1560,6 +1804,8 @@ impl DaemonError {
             Self::ActionKindMismatch
             | Self::InvalidMcpServerLaunch
             | Self::InvalidLocalMcpToolCall
+            | Self::InvalidRemoteMcpConnect
+            | Self::InvalidRemoteMcpToolCall
             | Self::UnsupportedTerminalAction
             | Self::GenericDispatchRequiresOpaqueAction
             | Self::ArtifactAcceptanceRequiresGenUiCompile => "unsupported_action",
@@ -1600,9 +1846,14 @@ impl DaemonError {
             | Self::BrokeredMcpBindingMismatch
             | Self::BrokeredMcpReplayMismatch
             | Self::InvalidAgentCapabilityPolicy
+            | Self::AgentCapabilityBindingMismatch
+            | Self::AgentCapabilityStatePoisoned
             | Self::InvalidLocalMcpRuntimeReceipt
             | Self::InvalidLocalMcpToolCallReceipt
             | Self::LocalMcpRuntimeNotRecorded
+            | Self::InvalidRemoteMcpRuntimeReceipt
+            | Self::InvalidRemoteMcpToolCallReceipt
+            | Self::RemoteMcpRuntimeNotRecorded
             | Self::UnsafeOperationEnvironment(_)
             | Self::EmptyMessage
             | Self::MessageTooLarge(_)

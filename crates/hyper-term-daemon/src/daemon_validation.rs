@@ -1,5 +1,71 @@
 use super::*;
 
+pub(super) fn validate_remote_mcp_connect(
+    connect: &hyper_term_protocol::RemoteMcpServerConnect,
+) -> Result<(), DaemonError> {
+    let credential_valid = connect.credential_binding.as_ref().is_none_or(|binding| {
+        binding.target_name.eq_ignore_ascii_case("authorization")
+            && connect.auth_audience.as_deref() == Some(binding.audience.as_str())
+            && binding.scope == hyper_term_protocol::BindingScope::Server
+            && binding.lifetime == hyper_term_protocol::BindingLifetime::Server
+            && matches!(
+                &binding.exposure,
+                hyper_term_protocol::CredentialExposure::HttpHeader { name }
+                    if name.eq_ignore_ascii_case("authorization")
+            )
+    });
+    if connect.schema_version != hyper_term_protocol::REMOTE_MCP_CONNECT_SCHEMA_VERSION
+        || connect.server_id.is_empty()
+        || connect.server_id.len() > 64
+        || !connect
+            .server_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        || !connect.endpoint.starts_with("https://")
+        || connect.endpoint.len() > 2048
+        || connect.endpoint.contains(['@', '?', '#'])
+        || connect.requested_scopes.len() > 32
+        || connect.requested_scopes.iter().any(|scope| {
+            scope.is_empty() || scope.len() > 128 || scope.chars().any(char::is_whitespace)
+        })
+        || !connect
+            .requested_scopes
+            .windows(2)
+            .all(|pair| pair[0] < pair[1])
+        || connect.interaction_budget.recursion_depth_remaining != 0
+        || connect.interaction_budget.model_calls_remaining != 0
+        || connect.interaction_budget.process_count_remaining != 0
+        || connect.interaction_budget.tool_calls_remaining == 0
+        || connect.interaction_budget.tool_calls_remaining > 256
+        || connect.interaction_budget.output_bytes_remaining == 0
+        || connect.interaction_budget.output_bytes_remaining > 1024 * 1024
+        || connect.interaction_budget.wall_time_ms_remaining == 0
+        || connect.interaction_budget.wall_time_ms_remaining > 60 * 60 * 1_000
+        || connect.credential_binding.is_some() != connect.auth_audience.is_some()
+        || !credential_valid
+    {
+        return Err(DaemonError::InvalidRemoteMcpConnect);
+    }
+    Ok(())
+}
+
+pub(super) fn validate_remote_mcp_tool_call(
+    call: &hyper_term_protocol::RemoteMcpToolCall,
+) -> Result<(), DaemonError> {
+    if call.schema_version != hyper_term_protocol::REMOTE_MCP_TOOL_CALL_SCHEMA_VERSION
+        || call.server_id.is_empty()
+        || call.server_id.len() > 64
+        || !valid_mcp_receipt_text(&call.tool_name, 256)
+        || call.budget_before.recursion_depth_remaining != 0
+        || call.budget_before.model_calls_remaining != 0
+        || call.budget_before.process_count_remaining != 0
+        || call.budget_before.tool_calls_remaining == 0
+    {
+        return Err(DaemonError::InvalidRemoteMcpToolCall);
+    }
+    Ok(())
+}
+
 pub(super) fn validate_local_mcp_tool_call(call: &LocalMcpToolCall) -> Result<(), DaemonError> {
     if call.schema_version != hyper_term_protocol::LOCAL_MCP_TOOL_CALL_SCHEMA_VERSION
         || call.server_id.is_empty()
@@ -83,6 +149,12 @@ struct NegotiatedMcpRuntimeIdentity<'a> {
     enforced_sandbox_profile_digest: &'a str,
     capabilities_digest: &'a str,
     catalog_digest: &'a str,
+    #[serde(skip_serializing_if = "slice_is_empty")]
+    credential_leases: &'a [hyper_term_protocol::CredentialLeaseReceipt],
+}
+
+fn slice_is_empty<T>(values: &[T]) -> bool {
+    values.is_empty()
 }
 
 pub(super) fn validate_local_mcp_runtime_receipt(
@@ -98,8 +170,39 @@ pub(super) fn validate_local_mcp_runtime_receipt(
         || receipt.credential_scope != receipt.launch.credential_scope
         || receipt.per_call_isolation
         || receipt.tools.len() > 256
+        || receipt.credential_leases.len() > 16
     {
         return Err(DaemonError::InvalidLocalMcpRuntimeReceipt);
+    }
+
+    for lease in &receipt.credential_leases {
+        let valid_exposure = match &lease.exposure {
+            hyper_term_protocol::CredentialExposure::Environment { name } => {
+                name == &lease.target_name && valid_credential_environment_name(name)
+            }
+            hyper_term_protocol::CredentialExposure::HttpHeader { .. } => false,
+            hyper_term_protocol::CredentialExposure::PrivateFile { relative_path } => {
+                !relative_path.as_os_str().is_empty()
+                    && !relative_path.is_absolute()
+                    && relative_path
+                        .components()
+                        .all(|component| matches!(component, std::path::Component::Normal(_)))
+            }
+        };
+        if Uuid::parse_str(&lease.lease_id).is_err()
+            || !valid_mcp_receipt_text(&lease.binding_id, 128)
+            || !valid_credential_environment_name(&lease.target_name)
+            || !valid_mcp_receipt_text(&lease.provider_id, 128)
+            || !valid_mcp_receipt_text(&lease.secret_id, 256)
+            || !valid_mcp_receipt_text(&lease.audience, 512)
+            || lease
+                .provider_version
+                .as_deref()
+                .is_some_and(|version| !valid_mcp_receipt_text(version, 128))
+            || !valid_exposure
+        {
+            return Err(DaemonError::InvalidLocalMcpRuntimeReceipt);
+        }
     }
 
     let mut previous_name: Option<&str> = None;
@@ -138,6 +241,7 @@ pub(super) fn validate_local_mcp_runtime_receipt(
         enforced_sandbox_profile_digest: receipt.enforced_sandbox_profile_digest.as_str(),
         capabilities_digest: receipt.capabilities_digest.as_str(),
         catalog_digest: receipt.catalog_digest.as_str(),
+        credential_leases: &receipt.credential_leases,
     })?;
     if receipt.runtime_identity_digest.as_str() != expected_runtime {
         return Err(DaemonError::InvalidLocalMcpRuntimeReceipt);
@@ -148,6 +252,14 @@ pub(super) fn validate_local_mcp_runtime_receipt(
         return Err(DaemonError::InvalidLocalMcpRuntimeReceipt);
     }
     Ok(())
+}
+
+fn valid_credential_environment_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
 fn valid_mcp_receipt_text(value: &str, maximum: usize) -> bool {

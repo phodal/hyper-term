@@ -1,7 +1,12 @@
-use std::io::{Error, ErrorKind, Read as _};
+#[cfg(target_os = "macos")]
+use std::io::Read as _;
+#[cfg(any(test, target_os = "macos"))]
+use std::io::{Error, ErrorKind};
 
+#[cfg(target_os = "macos")]
 const MAX_CLAUDE_KEYCHAIN_BYTES: u64 = 2 * 1024 * 1024;
 
+#[cfg(any(test, target_os = "macos"))]
 pub(crate) fn sanitize_claude_credentials(source: &[u8]) -> Result<Vec<u8>, std::io::Error> {
     let source: serde_json::Value = serde_json::from_slice(source)
         .map_err(|error| Error::new(ErrorKind::InvalidData, error))?;

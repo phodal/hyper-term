@@ -47,11 +47,19 @@ pub const Provider = enum {
 
 pub const Readiness = enum {
     unavailable,
+    sandbox_unavailable,
     authenticated,
     available,
     login_required,
     provider_missing,
     probe_failed,
+};
+
+pub const Containment = enum {
+    ready,
+    backend_unavailable,
+    proxy_only_unsupported,
+    platform_unsupported,
 };
 
 pub const LoginCopyState = enum { idle, copying, copied, failed };
@@ -104,23 +112,27 @@ pub fn menuLabel(provider: Provider, readiness: Readiness) []const u8 {
             .authenticated => "Codex · App Server · authenticated",
             .login_required => "Codex · App Server · sign in required",
             .probe_failed => "Codex · App Server · readiness failed",
+            .sandbox_unavailable => "Codex · App Server · sandbox unavailable",
             else => "Codex · App Server · unavailable",
         },
         .codex_acp => switch (readiness) {
             .authenticated => "Codex · ACP · authenticated",
             .login_required => "Codex · ACP · sign in required",
             .probe_failed => "Codex · ACP · readiness failed",
+            .sandbox_unavailable => "Codex · ACP · sandbox unavailable",
             else => "Codex · ACP · unavailable",
         },
         .claude_acp => switch (readiness) {
             .authenticated => "Claude · ACP · authenticated",
             .login_required => "Claude · ACP · sign in required",
             .probe_failed => "Claude · ACP · readiness failed",
+            .sandbox_unavailable => "Claude · ACP · sandbox unavailable",
             else => "Claude · ACP · unavailable",
         },
         .copilot_acp => switch (readiness) {
             .available => "Copilot · ACP · auth on session",
             .probe_failed => "Copilot · ACP · readiness failed",
+            .sandbox_unavailable => "Copilot · ACP · sandbox unavailable",
             else => "Copilot · ACP · unavailable",
         },
     };
@@ -143,6 +155,10 @@ test "provider labels preserve protocol and readiness" {
     try std.testing.expectEqualStrings(
         "Copilot · ACP · auth on session",
         menuLabel(.copilot_acp, .available),
+    );
+    try std.testing.expectEqualStrings(
+        "Codex · App Server · sandbox unavailable",
+        menuLabel(.codex, .sandbox_unavailable),
     );
 }
 

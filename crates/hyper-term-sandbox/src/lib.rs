@@ -5,9 +5,17 @@
 //! silently falls back to an ordinary process spawn.
 
 mod lima;
+#[cfg(any(target_os = "linux", test))]
+mod linux;
+#[cfg(target_os = "macos")]
 mod macos;
+mod native;
 mod worktree;
 
 pub use lima::*;
+#[cfg(any(target_os = "linux", test))]
+pub use linux::*;
+#[cfg(target_os = "macos")]
 pub use macos::*;
+pub use native::*;
 pub use worktree::*;

@@ -39,9 +39,9 @@ test "provider sign-in opens an ordinary Terminal and copies without executing" 
     const agent_url = "http://127.0.0.1:55321/?token=abcdef0123456789abcdef0123456789";
     const signed_out =
         \\[
-        \\  {"id":"codex","protocol":"codex-app-server-v2","readiness":"login_required","containment":"native_seatbelt"},
-        \\  {"id":"codex-acp","protocol":"acp-v1","readiness":"login_required","containment":"native_seatbelt"},
-        \\  {"id":"claude-acp","protocol":"acp-v1","readiness":"login_required","containment":"native_seatbelt"}
+        \\  {"id":"codex","protocol":"codex-app-server-v2","readiness":"login_required","containment":"native_seatbelt","containment_status":"ready"},
+        \\  {"id":"codex-acp","protocol":"acp-v1","readiness":"login_required","containment":"native_seatbelt","containment_status":"ready"},
+        \\  {"id":"claude-acp","protocol":"acp-v1","readiness":"login_required","containment":"native_seatbelt","containment_status":"ready"}
         \\]
     ;
     var model = main.initialModelWithProviderStatus(terminal_url, agent_url, "", signed_out);
@@ -78,9 +78,9 @@ test "provider sign-in opens an ordinary Terminal and copies without executing" 
 
     const signed_in =
         \\[
-        \\  {"id":"codex","protocol":"codex-app-server-v2","readiness":"authenticated","containment":"native_seatbelt"},
-        \\  {"id":"codex-acp","protocol":"acp-v1","readiness":"authenticated","containment":"native_seatbelt"},
-        \\  {"id":"claude-acp","protocol":"acp-v1","readiness":"login_required","containment":"native_seatbelt"}
+        \\  {"id":"codex","protocol":"codex-app-server-v2","readiness":"authenticated","containment":"native_seatbelt","containment_status":"ready"},
+        \\  {"id":"codex-acp","protocol":"acp-v1","readiness":"authenticated","containment":"native_seatbelt","containment_status":"ready"},
+        \\  {"id":"claude-acp","protocol":"acp-v1","readiness":"login_required","containment":"native_seatbelt","containment_status":"ready"}
         \\]
     ;
     main.update(&model, .{ .agent_providers_refreshed = .{
@@ -94,7 +94,7 @@ test "provider sign-in opens an ordinary Terminal and copies without executing" 
 test "Claude sign-in keeps its command explicit when clipboard fails" {
     const agent_url = "http://127.0.0.1:55321/?token=abcdef0123456789abcdef0123456789";
     const signed_out =
-        \\[{"id":"claude-acp","protocol":"acp-v1","readiness":"login_required","containment":"native_seatbelt"}]
+        \\[{"id":"claude-acp","protocol":"acp-v1","readiness":"login_required","containment":"native_seatbelt","containment_status":"ready"}]
     ;
     var model = main.initialModelWithProviderStatus("", agent_url, "", signed_out);
     var fx = main.Effects.init(testing.allocator);

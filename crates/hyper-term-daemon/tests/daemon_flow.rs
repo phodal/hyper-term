@@ -1,27 +1,31 @@
 #![cfg(unix)]
 
 use std::collections::BTreeMap;
+#[cfg(target_os = "macos")]
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+#[cfg(target_os = "macos")]
 use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
 use hyper_term_core::{TerminalEvent, TerminalReplay};
 use hyper_term_daemon::{BrokeredMcpRuntimeConfig, DaemonError, DaemonState, spawn_unix_server};
 use hyper_term_protocol::{
-    ApprovalActionDetail, ApprovalDetailDigest, BlockPayload, ClientId, ContextDigest,
-    ControlRequest, ControlRequestEnvelope, ControlResponse, DomainEvent, EventEnvelope,
-    GenUiArtifactCandidate, GenUiCompilerIdentity, LocalMcpCredentialScope, LocalMcpServerLaunch,
-    LocalMcpServerLifecycle, LocalMcpServerRuntimeReceipt, LocalMcpToolCall,
-    LocalMcpToolCallReceipt, LocalMcpToolContractReceipt, McpArgumentsDigest,
-    McpCapabilitiesDigest, McpCatalogDigest, McpRuntimeIdentityDigest, McpToolContractDigest,
-    McpToolResultDigest, OperationAction, OperationCompletion, OperationKind, OperationOutcome,
-    OperationState, PermissionDecision, RequestId, RiskClass, SandboxProfileDigest,
-    TerminalCommand, TerminalDataFrame, TerminalInputFrame, TerminalSize, WireFrame,
-    canonical_mcp_json_bytes, read_frame, write_frame,
+    ApprovalActionDetail, BlockPayload, ClientId, ContextDigest, ControlRequest,
+    ControlRequestEnvelope, ControlResponse, DomainEvent, GenUiArtifactCandidate,
+    GenUiCompilerIdentity, LocalMcpCredentialScope, LocalMcpServerLaunch, LocalMcpServerLifecycle,
+    LocalMcpServerRuntimeReceipt, LocalMcpToolCall, LocalMcpToolCallReceipt,
+    LocalMcpToolContractReceipt, McpArgumentsDigest, McpCapabilitiesDigest, McpCatalogDigest,
+    McpRuntimeIdentityDigest, McpToolContractDigest, McpToolResultDigest, OperationAction,
+    OperationCompletion, OperationKind, OperationOutcome, OperationState, PermissionDecision,
+    RequestId, RiskClass, SandboxProfileDigest, TerminalCommand, TerminalInputFrame, TerminalSize,
+    WireFrame, canonical_mcp_json_bytes, read_frame, write_frame,
 };
+#[cfg(target_os = "macos")]
+use hyper_term_protocol::{ApprovalDetailDigest, EventEnvelope, TerminalDataFrame};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
@@ -100,6 +104,7 @@ fn local_mcp_runtime_receipt(launch: LocalMcpServerLaunch) -> LocalMcpServerRunt
         runtime_identity_digest,
         tools,
         per_call_isolation: false,
+        credential_leases: Vec::new(),
     }
 }
 
