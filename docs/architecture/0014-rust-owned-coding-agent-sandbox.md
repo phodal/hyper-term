@@ -1,6 +1,6 @@
 # ADR 0014: Enforce Coding Agent execution through layered Rust-owned sandboxes
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-07-18
 - Depends on: [ADR 0002](0002-runtime-authority-boundaries.md),
   [ADR 0008](0008-license-scoped-warp-reuse.md), and
@@ -562,6 +562,60 @@ execution, hermetic dependencies, resource isolation, and review-only
 acceptance still require Tier 2; protocol tool requests continue through the
 Rust broker instead of inheriting workspace write authority.
 
+### Implemented Linux offline namespace baseline
+
+The native launcher now dispatches Linux Agent operations to a Rust-owned
+bubblewrap compiler instead of attempting to use macOS Seatbelt. The compiler
+resolves and validates the fixed `/usr/bin/bwrap` executable, clears the host
+environment, builds an empty-root mount view, and applies exact read-only and
+writable bind mounts plus deny overlays. It creates fresh user, PID, IPC, UTS,
+cgroup, and network namespaces, a fresh `/proc`, a minimal `/dev`, a new
+session, drops all capabilities, and disables nested user-namespace creation.
+Top-level usr-merge aliases such as `/bin` and `/lib` are retained as read-only
+mounts so an approved executable and its ELF interpreter remain available
+without mounting the host root.
+
+This baseline deliberately accepts only offline profiles whose process tree may
+spawn arbitrary executables and which request no resource limits. Proxy-only
+networking fails closed until there is a reviewed host-to-namespace proxy
+bridge. Executable or child-process restrictions fail closed until the seccomp
+execution supervisor exists, and resource limits fail closed until the cgroup
+supervisor can enforce them. The native dispatcher is connected at daemon,
+Codex/ACP, Deno, and local MCP process boundaries, so Linux receives these
+explicit unsupported-policy errors rather than an unavailable-Seatbelt error
+or an unsandboxed fallback.
+
+The Linux CI job installs bubblewrap on Ubuntu 24.04 and requires a real
+negative-boundary test. The child can write its approved scratch root but
+cannot read a denied credential, mutate a read-only `.git` subtree, see
+unmounted `/etc` or `/sys`, obtain an IPv4 or IPv6 route, or create a nested
+user namespace. The test also verifies the host files after the child exits.
+
+Provider discovery now includes a Rust-owned native-sandbox capability probe.
+Each provider inventory refresh probes the host once and attaches both the
+selected backend and a structured containment status to every provider. On
+macOS the probe verifies the pinned Seatbelt executable before advertising
+providers as ready. On Linux it compiles and executes a minimal offline profile
+through the pinned bubblewrap path, so a present but unusable binary fails the
+same way as a missing backend. Refresh deliberately reruns the probe, allowing
+an operator to repair the host configuration without restarting the daemon.
+
+The Agent start gate consumes that same status before it creates an Agent task,
+runtime directory, MCP broker, or provider process. `backend_unavailable`,
+`proxy_only_unsupported`, and `platform_unsupported` are distinct fail-closed
+results with stable HTTP messages. The Native provider picker requires the
+structured status field, disables affected providers, and shows an actionable
+"sandbox unavailable" state plus a status line confirming that no command was
+executed. A missing or contradictory status document fails closed instead of
+falling back to the legacy ready-provider list. Linux providers therefore stay
+disabled while their managed proxy-only profile is unsupported, even though
+the stricter offline command subset is independently qualified.
+
+This is evidence for the strict offline namespace subset, not completion of
+Phase 2. Seccomp mediation, cgroup resource enforcement, managed proxy-only
+networking, PTY conformance, and broader Linux release qualification remain
+open.
+
 ### Implemented Tier 2 Lima execution baseline
 
 `hyper-term-sandbox` owns the Tier 2 source and execution lifecycle. It creates
@@ -676,6 +730,36 @@ pinned image is still open.
 Opaque ACP provider workloads also remain on the Tier 1 control-process path
 until their credentials, dependencies, and broker channels can be staged into
 this environment without broadening its mounts.
+
+### Acceptance reconciliation (2026-07-25)
+
+The layered authority model is now the accepted product boundary. macOS Tier 1
+is the qualified provider/Deno/local-MCP control-process path, including
+Seatbelt, managed hostname proxy, private homes, explicit credential roots,
+process-group supervision, deadlines, output limits, and host-observed resident
+memory budgets. Linux has a qualified stricter offline Bubblewrap subset with a
+real Ubuntu negative-boundary gate. Profiles that request Linux proxy-only,
+seccomp-mediated executable allowlists, or unavailable resource mechanisms are
+rejected explicitly; the Native provider picker reports “sandbox unavailable”
+before creating a task or executing a command.
+
+Tier 2 is implemented as an opt-in Lima/VZ isolated-task backend with exact-
+commit worktrees, digest-pinned local images, bounded resources, network-free
+task execution, durable result inventory, restart cleanup, review-only Diff,
+and a second workspace-apply approval. It is advertised to ACP only when the
+complete runner/image/digest tuple passes the Rust probe. The source repository
+contains a passing real-image integration gate, but the ordinary release does
+not download or silently choose a 225 MiB VM image; without an operator-supplied
+pinned image the feature remains visibly unavailable. That is a fail-closed
+product state, not an unsandboxed fallback.
+
+Ordinary Terminal tabs continue to use the explicit user-shell path and are
+never relabelled as Agent sandboxes. Windows and broader Linux proxy/seccomp
+profiles remain unsupported platforms/capabilities and cannot be selected.
+Future support must pass the same negative conformance suite before changing
+the runtime capability report. This accepts the architecture and its currently
+advertised backends without claiming that every delivery-plan phase ships on
+every OS.
 
 ## Audit and observability
 

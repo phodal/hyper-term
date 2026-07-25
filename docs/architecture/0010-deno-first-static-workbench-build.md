@@ -1,6 +1,6 @@
 # ADR 0010: Build the static workbench with Deno and exclude Vite
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-07-18
 - Refines: [ADR 0003](0003-brokered-deno-sidecar.md),
   [ADR 0005](0005-incremental-react-compilation.md)
@@ -147,6 +147,43 @@ adapter rather than allowing its API to leak into application code.
 - **Let generated UI participate in workbench HMR.** It can mutate executable
   state without creating the immutable artifact transition required by Rust and
   Time Travel.
+
+## Implementation evidence (2026-07-25)
+
+The trusted Workbench now has one JavaScript/TypeScript task surface:
+`deno.json` with a frozen `deno.lock`. The repository pins Deno 2.9.3 for CI,
+packaging, and local release probes. `build:workbench` cleans only the generated
+Workbench output, invokes Deno's browser bundler for the HTML entrypoint, the
+compiler Worker, and the isolated preview shell, copies the pinned
+`esbuild.wasm`, inlines the preview capsule, and finishes with a bounded build
+verifier. That verifier rejects Vite client imports, Vite runtime markers,
+localhost development origins, source-absolute paths, missing source maps, and
+incomplete preview assets.
+
+ADR 0013 replaced the historical Tauri shell named above with the Native SDK
+product shell without changing this build boundary. Packaging copies the
+already-built Workbench directory into the app resources and stages Deno
+separately as an on-demand brokered tooling runtime. The Native renderer and
+Rust supervisor therefore load static Workbench assets; they do not start a
+Vite, HMR, or Deno frontend service at application boot. The generated-UI hot
+path remains the separate persistent `esbuild-wasm` Worker and can publish only
+through the Rust artifact-acceptance operation.
+
+The current dependency graph contains no Vite, `@vitejs`, `vite/client`, or
+Vitest dependency. Node package trees that are deliberately shipped for
+reviewed ACP adapters are a different runtime plane and are not imported by the
+trusted Workbench build.
+
+Validation on the pinned Deno 2.9.3 runtime passes `deno task check` and all 92
+Deno tests. Two consecutive clean Workbench builds produced the same ten files
+and the same aggregate SHA-256 manifest digest
+`ceeb574eff87edbb14a1693466943eed6600bd9e0796eff2765d8434b283641a`.
+The browser gate loaded only the static output, exercised CodeMirror through the
+real `esbuild-wasm` Worker and bridge-free preview, verified cancellation and
+100/500/1,000-module graphs, and observed a 20.1 ms warm p95 against the 100 ms
+budget with no main-thread long tasks. Light, Diff, and 480-pixel layouts were
+captured and visually inspected without overlap, missing controls, or a Vite
+error surface.
 
 ## Validation gates
 

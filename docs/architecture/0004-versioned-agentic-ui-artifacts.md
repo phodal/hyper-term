@@ -1,6 +1,6 @@
 # ADR 0004: Represent Agentic UI as versioned artifacts, not native authority
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-07-18
 - Depends on: [ADR 0002](0002-runtime-authority-boundaries.md),
   [ADR 0003](0003-brokered-deno-sidecar.md)
@@ -196,11 +196,35 @@ operation, Agent, MCP tool, shell command, or workspace write that produced the
 revision. Restart tests prove the same history and historical source can be
 recovered from the journal and private Artifact store.
 
-This closes the first accepted-artifact, last-known-good delivery, initial
+This closes the accepted-artifact, last-known-good delivery, initial
 runtime-error mapping, source-recovery, fixed-file-tree editor navigation,
 accepted-revision replay, workspace hunk-selection, and hostile-artifact
-isolation slices. It does not yet close the complete resource-budget or
-accessibility gates below.
+isolation slices.
+
+## Isolation and visual-quality reconciliation (2026-07-25)
+
+The accepted preview now has an explicit surface lease in addition to its
+opaque sandbox and channel token. Every host/view message carries the surface,
+renderer generation, random lease token, Artifact identity, and source
+revision. The host rejects expired generations, wrong tokens, cross-surface or
+cross-Artifact events, and stale revisions; the iframe accepts control only
+from its parent and cannot use its bootstrap lease after an Artifact is
+mounted. The real browser gate replays that expired bootstrap envelope and
+observes no renderer response.
+
+Logical resources are bounded independently of the WebView implementation:
+source is limited to 1,000 files and 1 MiB, accepted render bytes and source
+maps have fixed caps, control messages are limited to 64 KiB, runtime trace and
+error payloads have tighter caps, scheduling retains only the newest waiting
+compile, and the active task owns at most one mounted isolated Artifact
+surface. The fixed visual-quality matrix measures eleven narrow, tablet,
+desktop, light, dark, reduced-motion, focus, CJK content-stress, and declared
+state scenarios before Rust records the review result. Keyboard semantics,
+focus visibility, source-mapped recovery, hostile network/native/clipboard/
+popup attempts, and narrow layouts run against the built product. Platform
+process memory and CPU pressure remain supervisor/host responsibilities under
+ADR 0003 and ADR 0014; they are deliberately not authority granted to an
+Artifact manifest.
 
 ## Validation gates
 

@@ -1,6 +1,6 @@
 # ADR 0011: Project agent protocols into a versioned Block Render document
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-07-18
 - Depends on: [ADR 0006](0006-semantic-time-travel-debug.md),
   [ADR 0009](0009-rust-acp-mcp-adapters.md)
@@ -309,8 +309,34 @@ Agent session's Block into an authenticated local preview URL and leases a
 dedicated system WebView aligned to the Agentic UI slot. Inactive terminal and
 artifact WebViews collapse to a 1-by-1 inline surface. Projection tests, the
 authenticated HTTP fixture, browser capsule verification, and Native semantic
-automation cover this initial route; pooled multi-block eviction and stale
-renderer-lease tests remain open.
+automation cover this initial route. The current product has exactly one
+selected Artifact projection per task and one mounted isolated Artifact surface
+for the active task, so its isolated-surface pool has an explicit capacity of
+one and never allocates a WebView for historical blocks. A future product change
+that makes multiple isolated Artifacts simultaneously interactive must add the
+multi-surface eviction and restoration policy before raising that capacity.
+
+## Renderer lease implementation evidence (2026-07-25)
+
+The isolated Artifact preview protocol now binds every boot, render, replay,
+trace, runtime-error, ready, and visual-quality message to the complete
+`surface_id`, `renderer_generation`, `lease_token`, `block_id`, and
+`block_revision` identity. The trusted Workbench creates one bootstrap lease,
+rotates both generation and random token when an accepted Artifact revision
+changes, and accepts artifact events only under the exact active lease. A frame
+reload can announce only its bootstrap lifecycle; it cannot use that expired
+generation for an artifact event.
+
+The bridge-free preview accepts control messages only from its parent window,
+requires the Artifact identity and source revision to match the proposed lease,
+and adopts only the same lease or a newer generation on the same surface and
+channel. Visual-quality captures receive a distinct token and monotonically
+increasing renderer generation for every viewport. Unit tests reject expired
+generations, wrong tokens, cross-surface messages, wrong blocks, and stale block
+revisions. The real browser gate also replays the bootstrap render envelope
+after the accepted Artifact is ready and proves that it produces no renderer
+response, while the ordinary editor-to-preview path remains within its warm
+latency budget.
 
 ## Streaming implementation evidence (2026-07-20)
 

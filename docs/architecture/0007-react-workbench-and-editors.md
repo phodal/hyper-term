@@ -1,6 +1,6 @@
 # ADR 0007: Use React projections with transactional editor adapters
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-07-18
 - Depends on: [ADR 0004](0004-versioned-agentic-ui-artifacts.md),
   [ADR 0006](0006-semantic-time-travel-debug.md)
@@ -309,6 +309,31 @@ surfaces for `react`, `react/jsx-runtime`, and `@hyper/runtime`. These files liv
 under the session scratch root, are not Artifact source, and grant no workspace
 or network authority. This removes false JSX/import diagnostics without
 weakening real Deno diagnostics or changing the browser compiler boundary.
+
+## Acceptance reconciliation (2026-07-25)
+
+ADR 0013 subsequently selected the Native SDK as the product shell. The
+provider-neutral prompt composer therefore lives in Native rather than in the
+trusted React origin. Its bounded text buffer preserves per-session drafts,
+IME composition, CJK visual-height behavior, focus restoration, failed-turn
+recovery, explicit command/Skill intent, and Rust-owned prompt submission.
+There is no current canonical rich-document composer whose data would justify
+shipping Tiptap/ProseMirror, and no measured editor workload justifies paying
+Monaco's second editor runtime. Those candidates remain optional adapters, not
+missing dependencies of the product selected by ADR 0013.
+
+React remains the accepted projection for the Artifact Workbench. CodeMirror 6
+is the selected code, Diff, and history adapter; its complete fixed-file draft,
+selection, checkpoint transaction, baseline digest, and revision are stored by
+Rust and migrate across restart. Deno LSP is advisory, while Workspace Apply
+creates one digest-bound Rust approval and transaction. Keyboard-only roving
+tabs, focus visibility, CJK source, narrow layouts, imported-file diagnostics,
+stale-base rejection, and isolated-preview focus transfer are covered by unit,
+Native semantic, and authenticated browser gates. Binary result ingestion uses
+the separate bounded Tier 2 transaction contract and never grants binary file
+authority to this editor. Voice is not exposed by the current product; adding
+capture would require its own permission, retention, transcript-confirmation,
+and no-raw-execution acceptance evidence before the adapter is registered.
 
 ## Validation gates
 

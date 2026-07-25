@@ -1,6 +1,6 @@
 # ADR 0017: Separate daemon control planes with capability-scoped authority
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-07-22
 - Depends on: [ADR 0002](0002-runtime-authority-boundaries.md),
   [ADR 0004](0004-versioned-agentic-ui-artifacts.md),
@@ -827,6 +827,46 @@ These slices do not claim host-pixel equivalence. Native SDK automation can
 capture its retained native canvas but explicitly cannot capture WebView
 pixels, so host screenshot evidence remains the one explicit coverage gap and
 a clean objective report is still `NeedsReview`.
+
+## Capability-plane implementation evidence (2026-07-25)
+
+The final Phase 2 transport boundary now replaces the temporary restricted use
+of the desktop protocol:
+
+- `hyper-term-protocol` defines an independent `HTAP` v1 frame codec whose
+  request vocabulary is limited to `Hello`, `ProposeTool`, and
+  `RunAuthorizedTool`. Its messages contain no task selector, client-selected
+  role, permission decision, terminal request, task snapshot, generic
+  operation transition, or artifact-acceptance request. The decoder rejects a
+  desktop `HTRM` frame before deserializing its payload.
+- Every provider session receives a private `0700` runtime root and `0600`
+  capability socket already bound to one daemon task and one bounded tool
+  catalog. A general desktop `ControlClient` cannot negotiate that listener.
+  The MCP connector uses a separate Rust client type that cannot construct a
+  `ControlRequest`.
+- Proposal identity is bound server-side across connector request ID, tool,
+  canonical proposal digest, canonical argument digest, operation ID, and
+  revision. The daemon recomputes both digests, owns proposal and execution
+  transitions, rejects cross-binding replay, and returns only its bounded tool
+  result. Completed bindings are retained for idempotent retry in a bounded
+  cache and evicted before they can exhaust the pending-work limit.
+- Capability connections receive only permission and operation-state events
+  for operations created through that capability. General task, block,
+  terminal, artifact, and unrelated operation events are never projected.
+  Expiry, explicit drop, invalid-request budget exhaustion, and provider
+  session teardown close every stream, unlink the socket, clear bindings, and
+  cancel work that was not dispatched.
+- The general desktop wire protocol is version 12 and no longer contains the
+  proposal, authorized-run, or raw broker-execution variants. Broker execution
+  remains a Rust-internal API used by the dedicated capability state machine.
+- Protocol, catalog, task-scope, request-binding, replay, event filtering,
+  capacity, expiry, invalid-budget, disconnect, and cancellation regressions
+  run in the Rust suite. The packaged macOS strict ACP -> MCP -> approval path
+  is the end-to-end release gate for this listener.
+
+Phase 5 still requires live authenticated Claude and Copilot runs plus the
+documented Native/WebView host-pixel capture gap. Those are release-evidence
+gaps, not compatibility fallbacks to the removed Agent control vocabulary.
 
 ## Validation gates
 

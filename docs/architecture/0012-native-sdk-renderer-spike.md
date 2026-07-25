@@ -1,6 +1,6 @@
 # ADR 0012: Keep the Tauri baseline and evaluate Native SDK as a renderer spike
 
-- Status: proposed
+- Status: superseded by [ADR 0013](0013-native-sdk-default-product-shell.md)
 - Date: 2026-07-18
 - Depends on: [ADR 0002](0002-runtime-authority-boundaries.md),
   [ADR 0010](0010-deno-first-static-workbench-build.md),
@@ -232,6 +232,19 @@ The cost is maintaining a second experimental client and a Rust daemon protocol.
 The spike is stopped if the shell-only comparison shows no meaningful benefit,
 if cross-platform rendering cannot meet the budget, or if the Rust/Zig boundary
 becomes a second authority.
+
+## Outcome
+
+The macOS spike completed and ADR 0013 selected the pinned Native SDK shell as
+the product direction. The Rust control kernel, bounded control and terminal
+planes, fixed Native markup, and bridge-free generated preview boundaries from
+this ADR remain in force. Tauri is no longer the default product adapter.
+
+The selection did not waive this ADR's replacement gates. Terminal correctness,
+renderer crash recovery, cross-platform qualification, packaging, updates, and
+the benchmark matrix remain release evidence owned by ADR 0013 and subsequent
+ADRs. This document is retained as the evaluated alternative and source of
+those gates, not as a second active shell decision.
 
 ## Rejected alternatives
 

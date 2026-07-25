@@ -1,6 +1,6 @@
 # ADR 0006: Implement Time Travel as semantic event replay
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-07-18
 - Depends on: [ADR 0004](0004-versioned-agentic-ui-artifacts.md),
   [ADR 0005](0005-incremental-react-compilation.md)
@@ -274,6 +274,27 @@ remain idempotent, timestamp-only and payload tampering fail closed, and unknown
 future storage schemas are not guessed. Cross-version Bug Capsule migration is
 implemented separately because its signed export digest covers a different
 contract.
+
+## Acceptance reconciliation (2026-07-25)
+
+The implemented boundary now covers the complete v1 decision: Rust-owned
+domain and Artifact journals rebuild deterministic Block and runtime
+projections across restart; editor history is revision-fenced and migrated
+independently; the generated runtime replays only explicit reducer actions,
+checkpoints, and recorded effect receipts; and the offline Bug Capsule opens in
+a dedicated replay-only product mode. Exact retries are idempotent, gaps and
+conflicting duplicates fail closed, and non-canonical console and wall-clock
+observations cannot change the replay digest.
+
+The Workbench exposes replay only for a deterministic boundary from the exact
+accepted source. Its isolated renderer verifies the Rust projection digest and
+has no live effect callback in replay mode. Returning to live state is a view
+transition; executing something again remains a new Rust operation through the
+ordinary approval boundary. Source-map tests retain the accepted virtual file
+and callsite, while browser and Native capsule gates cover visible replay state,
+responsive navigation, and offline inspection. This accepts semantic replay as
+the product contract without claiming arbitrary React Fiber, operating-system,
+or pixel rewind.
 
 ## Validation gates
 

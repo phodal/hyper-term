@@ -18,7 +18,7 @@ login shell. When you need a coding agent, create a separate Agent tab for
 structured messages, approvals, diffs, and generated interfaces.
 
 <p align="center">
-  <img src="docs/assets/hyper-term-ui.svg" width="100%" alt="Hyper Term native terminal interface" />
+  <img src="docs/assets/hyper-term-ui.svg" width="100%" alt="Hyper Term Codex ACP review with a Rust-brokered read-only tool approval" />
 </p>
 
 > [!IMPORTANT]
@@ -137,6 +137,92 @@ copies the fixed login command; it never executes the command for you. Paste,
 review, press Return, then choose **Refresh** to let Rust re-check readiness.
 Run `cargo run -p hyper-term-daemon --bin hyper-term-desktop -- --help` to see
 provider-path options.
+
+### Configure reviewed remote MCP servers
+
+Remote Streamable HTTP MCP is an explicit host feature. Pass a private `0600`
+JSON file with `--remote-mcp-config`; do not put a bearer token in that file.
+On macOS, the recommended source is a generic-password item in Keychain. On
+Linux, use an item exposed by the desktop Secret Service through
+`/usr/bin/secret-tool`. Rust performs the exact allowlisted lookup only after
+the matching connection approval enters `Dispatching`; lookup attributes and
+values are not projected into Native or the Agent transcript.
+
+Create or update the item without putting the token in shell history by keeping
+`-w` last and entering the value at the secure prompt:
+
+```bash
+/usr/bin/security add-generic-password -U \
+  -a docs \
+  -s dev.hyper-term.remote-mcp.docs \
+  -w
+```
+
+```json
+{
+  "version": 1,
+  "servers": [
+    {
+      "server_id": "docs",
+      "endpoint": "https://mcp.example.com/rpc",
+      "oauth_resource": "https://mcp.example.com/",
+      "auth_audience": "mcp.example.com",
+      "requested_scopes": ["tools.call"],
+      "credential": {
+        "secret_id": "docs-token",
+        "macos_keychain": {
+          "service": "dev.hyper-term.remote-mcp.docs",
+          "account": "docs"
+        }
+      },
+      "budget": {
+        "tool_calls": 8,
+        "output_bytes": 1048576,
+        "wall_time_ms": 60000
+      }
+    }
+  ]
+}
+```
+
+On Linux, store the token at the secure prompt. Secret Service attributes are
+lookup metadata, not secrets, so use stable non-sensitive names:
+
+```bash
+/usr/bin/secret-tool store \
+  --label='Hyper Term docs MCP' \
+  service dev.hyper-term.remote-mcp.docs \
+  account docs
+```
+
+Use the corresponding redacted provider entry in the private JSON file:
+
+```json
+"credential": {
+  "secret_id": "docs-token",
+  "linux_secret_service": {
+    "attributes": {
+      "service": "dev.hyper-term.remote-mcp.docs",
+      "account": "docs"
+    }
+  }
+}
+```
+
+For CI or an explicitly reviewed development launch, `credential` may instead
+name one allowlisted host variable with
+`"environment": "HYPER_DOCS_TOKEN"`. A credential must choose exactly one
+source. Missing, locked, timed-out, remapped, or unsupported-version credentials
+fail closed; the Native Remote MCP panel keeps the server disconnected and
+shows the recovery action.
+
+The authenticated Agent gateway exposes task-scoped status/connect and call
+operations at `/agent/session/remote-mcp` and
+`/agent/session/remote-mcp/call`. Connection and tool invocation require
+separate one-time approvals. Hyper Term disables redirects, transparent
+retries, stateless fallback, and expired-session reinitialization; uncertain
+effects remain `UnknownExecution`. Interactive OAuth login/refresh is not yet
+implemented, so the current host must supply a pre-issued audience-bound token.
 
 ### Build a local macOS app
 

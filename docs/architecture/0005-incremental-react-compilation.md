@@ -1,6 +1,6 @@
 # ADR 0005: Compile React artifacts incrementally with esbuild-wasm
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-07-18
 - Depends on: [ADR 0003](0003-brokered-deno-sidecar.md),
   [ADR 0004](0004-versioned-agentic-ui-artifacts.md)
@@ -297,3 +297,24 @@ initialization. At 1,000 modules it measured 4,248.4 ms cold, 19.1 ms warm p50,
 and 26.2 ms warm p95/max. This is below the editor timeout and confirms that the
 fast result is not dependent on an already-created module cache. These numbers
 are reference-machine evidence, not a cross-machine guarantee.
+
+## Acceptance reconciliation (2026-07-25)
+
+The production implementation now satisfies the selected compiler boundary:
+one persistent browser Worker performs advisory incremental builds, the
+isolated preview receives only bounded digest-checked candidates, and
+publication always crosses the full Rust-supervised Deno build and Artifact
+acceptance path. Static ESM uses the conservative module-slice engine; every
+semantics-sensitive construct falls back to the clean full-build engine rather
+than guessing. Stale and cancelled revisions cannot become visible.
+
+The current release gate executes the real Worker at 100, 500, and 1,000
+modules, checks complete indexed source maps, coalesces a twelve-edit burst,
+and measures the full CodeMirror-to-isolated-preview path. On 2026-07-25 that
+path produced 18.6 ms p95 over twelve warm edits with no main-thread long task;
+the 1,000-module leaf rebuild produced 5.5 ms p95. Deterministic branched-graph
+equivalence, missing dependency rejection, circular ESM behavior, full-build
+fallback selection, source-mapped runtime diagnostics, and hostile preview
+containment are automated. Declaration-local parsing remains an optional
+optimization, not an unimplemented correctness dependency of the accepted
+module-level design.

@@ -1,6 +1,6 @@
 # ADR 0001: Spike with xterm.js, target a native terminal hot path
 
-- Status: accepted for spike; native renderer decision pending bake-off
+- Status: accepted; product-shell decision completed by [ADR 0013](0013-native-sdk-default-product-shell.md)
 - Date: 2026-07-18
 
 ## Context
@@ -79,3 +79,20 @@ The native bake-off is `wezterm-term` versus `alacritty_terminal`, both behind a
 local `TerminalModel` trait. The first renderer experiment should use
 `winit + wgpu + cosmic-text/glyphon`; production will likely need a cell-aware
 glyph atlas rather than paragraph layout.
+
+## Outcome reconciliation (2026-07-25)
+
+ADR 0013 selected the Native SDK for trusted product chrome while retaining the
+Rust PTY/session core and the packaged xterm.js terminal surface. The shipped
+terminal uses ordered binary WebSocket frames rather than Tauri events, keeps
+Rust-owned input/generation leases, reconnect replay, bounded transcript and
+metadata, and selects WebGL with a tested DOM fallback. Browser and packaged
+Native gates cover real zsh, burst ordering, final-output drain, resize,
+reconnect, search/focus ownership, CJK input, theme, and renderer context loss.
+
+The original native cell-renderer bake-off is therefore no longer an unresolved
+launch decision. It remains a replaceable performance project behind
+`hyper-term-core`, not a prerequisite for the accepted Native SDK product
+shell. A future native cell renderer must beat the measured xterm.js surface on
+the listed latency, memory, accessibility, and crash-recovery gates before it
+can replace the current adapter.

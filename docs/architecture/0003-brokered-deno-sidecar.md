@@ -1,6 +1,6 @@
 # ADR 0003: Bundle Deno as a brokered sidecar and defer in-process embedding
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-07-18
 - Depends on: [ADR 0002](0002-runtime-authority-boundaries.md)
 
@@ -40,16 +40,19 @@ profiles and failure budgets.
 
 ## Permission integration
 
-The shipped Deno version must support the external permission broker. Rust sets
-`DENO_PERMISSION_BROKER_PATH` to a private Unix socket or named pipe owned by
-Hyper Term's `PermissionBroker`.
+The production boundary does not depend on Deno's external permission broker.
+Rust's `PermissionBroker` authorizes the exact compile, LSP, or package operation
+before launch, and the Rust-compiled OS sandbox is the runtime enforcement
+boundary. The supervised process receives no interactive prompt or ambient
+workspace capability.
 
-When this broker is active, Deno delegates checks made through its runtime
-permission system to it, ignores CLI allow/deny flags, suppresses interactive
-permission prompts, and exits if the broker connection or message ordering
-fails. This is a runtime capability decision point, not proof that every Deno
-CLI or native behavior was checked, and it is defense in depth rather than an
-OS sandbox.
+A compatible shipped Deno may additionally use `DENO_PERMISSION_BROKER_PATH`
+with a private Unix socket or named pipe. When enabled, malformed, reordered,
+disconnected, and unavailable broker traffic must terminate the sidecar. This
+remains defense in depth: initial imports, CLI internals, FFI, and native code
+cannot be assumed to cross the runtime permission API. Hyper Term therefore
+does not weaken its curated graph, offline cache, selected paths, provenance,
+or OS containment when that optional hook is unavailable.
 
 The runtime policy is:
 
@@ -206,11 +209,30 @@ fresh sidecar lazily.
 
 This closes distribution, framing, least-Deno-permission, macOS task
 containment, bounded in-process output, process-group hang/kill, and safe lazy
-sidecar replacement slices. It does not yet close OS-enforced resident-memory
-limits, memory-pressure recovery, permission-broker fault injection, non-macOS
-containment, update rollback, or the performance budget. Those remain milestone
-gates rather than being inferred from Deno CLI permissions or the Seatbelt
-profile alone.
+sidecar replacement slices.
+
+## Resource and platform reconciliation (2026-07-25)
+
+Every production Deno GenUI and LSP driver now carries a 1 GiB resident-memory
+budget; ACP/Codex provider drivers carry a separate 2 GiB budget. A dedicated
+Rust supervisor thread reads macOS `PROC_PIDTASKINFO` or Linux `/proc` resident
+accounting every 50 ms. Crossing the budget emits a bounded protocol failure,
+terminates the complete process group, and retains `UnknownExecution` whenever
+an effect was in flight. A regression test forces the limit, proves that the
+sidecar dies without becoming replayable, and immediately starts another
+healthy supervised process to show that the Rust kernel remains available.
+This is an explicit host-enforced RSS budget, not a claim that Seatbelt or Deno
+permissions are a memory sandbox.
+
+Linux Deno containment uses the same Rust-compiled profile through Bubblewrap;
+the real Ubuntu gate proves offline, out-of-scope file, and child-process denial.
+The browser and cold-process benchmarks publish warm latency and scale evidence,
+while package assembly pins and signs the Deno/runtime manifest and now ships a
+complete SBOM. Hyper Term updates the signed application bundle as a unit, so it
+does not independently hot-replace a Deno executable whose rollback would need
+a second updater transaction. The optional Deno external broker remains an
+additional hook; the required allow/deny/unavailable behavior is already owned
+and tested at the Rust operation broker before any sidecar launch.
 
 ## Validation gates
 

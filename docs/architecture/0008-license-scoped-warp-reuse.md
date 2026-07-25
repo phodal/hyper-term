@@ -1,6 +1,6 @@
 # ADR 0008: Reuse Warp by license and boundary, not by embedding its core
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-07-18
 - Depends on: [ADR 0002](0002-runtime-authority-boundaries.md)
 
@@ -104,3 +104,28 @@ identifying queueing, persistence, protocol, and redaction failure modes early.
   not copied Warp test or implementation code.
 - Review the product license and distribution model before any decision to fork
   or modify AGPL code.
+
+## Implementation evidence (2026-07-25)
+
+`THIRD_PARTY_POLICY.json` now supplies an exact license-expression allowlist,
+version-scoped non-SPDX exceptions, fixed tool/source provenance, and forbidden
+Warp source locations. `scripts/check_third_party_provenance.ts` resolves the
+complete Cargo lock graph, every npm/JSR module reachable from the distributed
+Deno entrypoints, and every package physically present in the ACP runtime. It
+also requires the workspace crate set to match
+`docs/provenance/capability-crates.json`, where each crate records its upstream
+contracts, reviewed dependencies, license, and implementation provenance.
+
+The checker fails closed for an absent license, a changed non-SPDX declaration,
+missing exception evidence, an unrecorded workspace crate, or a Warp repository
+or path source. Its fixture tests prove that a rejected AGPL component remains
+in the generated inventory instead of being filtered by policy. The current
+resolved graph contains 573 unique components and passes the gate.
+
+`deno task check` runs the provenance gate. CI generates and uploads the
+CycloneDX `hyper-term.cdx.json`; release validation publishes the same inventory
+as a checksummed release asset, and the macOS packaging jobs embed it at
+`Contents/Resources/SBOM.cdx.json` before signing. The automated policy does not
+replace legal review: in particular, the pinned Claude Agent SDK packages are
+recorded as `LicenseRef-Anthropic-Legal-Agreements`, so any version or license
+text change requires explicit re-review.

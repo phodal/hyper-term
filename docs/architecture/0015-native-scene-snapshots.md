@@ -1,7 +1,8 @@
 # ADR 0015: Capture Native UI as versioned scene snapshots
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-07-19
+- Implemented: 2026-07-24 (fixture capture and repository snapshot workflow)
 - Depends on: [ADR 0011](0011-versioned-block-render-document.md),
   [ADR 0013](0013-native-sdk-default-product-shell.md), and
   [ADR 0014](0014-rust-owned-coding-agent-sandbox.md)
@@ -323,6 +324,32 @@ normalization rules, SDK automation protocol work, and explicit review when
 rendering changes. A scene snapshot also cannot prove child WebView rendering;
 those surfaces continue to require separate browser or composited-raster
 verification.
+
+## Implementation evidence
+
+The first two rollout phases are implemented in the repository:
+
+- `terminal-default` and `agent-acp-review` project bounded models through the
+  production `rootView`, layout, and display-list path;
+- every tracked scenario contains the manifest, canonical Native SDK scene,
+  normalized semantics, and derived SVG described by this ADR;
+- the adapter parses and re-serializes every scene before accepting it, renders
+  a deterministic reference PNG for local visual review, and rejects loopback
+  tokens, local user paths, legacy `/workspace` paths, or runtime addresses;
+- `snapshot:update`, `snapshot:check`, `render:readme`, and
+  `check:readme-svg` are executable Deno tasks, with the read-only checks wired
+  into macOS CI;
+- the README visual is derived from the tracked `agent-acp-review` scene, while
+  `terminal-default` remains an independent regression fixture;
+- the fixture itself passes Native SDK layout and accessibility audits at the
+  supported minimum and default window sizes.
+
+The retained-frame automation capture and user-selected context-menu export in
+rollout phases 3 through 5 remain upstream/runtime work. The pinned Native SDK
+already owns the canonical `SceneJsonDocument`, parser, SVG writer, and reference
+renderer used here; Hyper Term does not duplicate those primitives. Until the
+SDK exposes a retained-frame capture command, the committed fixture path is the
+only snapshot authority and no UI claims live-scene export support.
 
 ## Rejected alternatives
 

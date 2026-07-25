@@ -1,6 +1,6 @@
 # ADR 0009: Embed ACP and MCP adapters behind the Rust permission broker
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-07-18
 - Depends on: [ADR 0002](0002-runtime-authority-boundaries.md),
   [ADR 0008](0008-license-scoped-warp-reuse.md)
@@ -266,12 +266,38 @@ set is enabled per release.
   the stricter Diff and GenUI MCP catalog. This is important for the normal
   Terminal default of starting in the user's home directory: Home is not
   silently treated as one giant Agent workspace.
-- Distribution still needs the containment decision in ADR 0014 and the full
-  fuzz and protocol-upgrade matrix. Provider sign-in recovery now has a
-  terminal-first Native baseline, but packaged credential and Keychain failure
-  cases still require release automation. The internal MCP adapter remains a
-  bounded stdio subset; adopting the complete Rust MCP SDK remains a release
-  gate.
+- The cross-platform containment, provider recovery, and remote MCP slices were
+  completed after this checkpoint and are reconciled below.
+
+## Acceptance reconciliation (2026-07-25)
+
+The product now has two independent official-SDK boundaries. ACP v1 uses the
+Rust `agent-client-protocol` types behind `StructuredAgentClient` for direct
+Codex and packaged Codex/Claude ACP adapters. MCP uses `rmcp` for reviewed local
+stdio servers and remote HTTPS/OAuth clients; Hyper Term does not expose a
+general MCP Server role. Both are normalized into the Rust journal and
+BlockDocument, and every effect remains an operation-bound proposal until the
+Rust broker authorizes the exact revision and digest.
+
+Driver framing, decoded queue bytes, stderr, discovery, capability catalogs,
+resident memory, deadlines, and process groups are bounded. Tests cover
+malformed and oversized frames, arbitrary transport splitting, output floods,
+process death before and during effects, idempotent retries, cancellation,
+provider exit, and `UnknownExecution` without replay. Executables, SDK/package
+versions, locks, runtime files, and every shipped dependency are digest-pinned
+and represented in the release SBOM. macOS Seatbelt and Linux Bubblewrap
+profiles keep provider, MCP, Deno, PTY, and preview authorities distinct.
+
+Native provider UX now distinguishes usable, login-required, unavailable,
+timed-out, missing credential, locked/unreachable credential service, and
+containment-unavailable states without hiding the provider. Credential brokers
+materialize only operation-scoped references, time out, redact receipts, and
+clean private files. Remote MCP configuration is private, revisioned, exact-
+origin/TLS bound, redirect-free, and separates OAuth acquisition from reviewed
+connection. Nested callback surfaces that are not implemented fail closed.
+Future ACP/MCP wire versions still require new golden fixtures and an explicit
+normalizer; accepting this ADR does not make unknown protocol variants
+implicitly compatible.
 
 ## Validation gates
 

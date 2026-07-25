@@ -1,6 +1,6 @@
 # ADR 0016: Compile execution contexts into operation-scoped authority
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-07-20
 - Depends on: [ADR 0002](0002-runtime-authority-boundaries.md),
   [ADR 0009](0009-rust-acp-mcp-adapters.md), and
@@ -1002,6 +1002,154 @@ five-crate workspace.
 - measure whether a separate crate, binary, repository, and release lifecycle
   reduce coupling in practice;
 - extract only the proven component set.
+
+## Implementation evidence (2026-07-25)
+
+Phases 1 and 2 are implemented in the Rust workspace: canonical hermetic and
+project context compilation, provenance-aware environment bindings, reserved
+name and code-injection rejection, context and environment digests,
+operation-scoped authorization, redacted receipts, and separately approved
+pinned local stdio MCP server and tool lifecycles all have executable tests.
+
+The first production Phase 3 materialization path is also implemented for
+reviewed local stdio MCP servers:
+
+- `CredentialRequirement` remains reference-only but now binds an explicit
+  environment or private-file exposure. The exposure participates in the
+  execution-context identity; credential bytes do not enter that digest.
+- The daemon owns a provider registry with explicit host-environment import
+  and private-file providers. On macOS it also owns an allowlisted Keychain
+  provider whose exact service/account lookup runs out of the async control
+  loop through `/usr/bin/security` with an empty inherited environment, bounded
+  output, and an eight-second timeout. Provider resolution occurs only after
+  the exact MCP launch or remote connection operation has entered `Dispatching`,
+  never during configuration, context compilation, discovery, or approval
+  rendering.
+- Opaque resolved values and materialized process environments implement
+  zeroing on drop and do not implement `Debug` or `Serialize`. Environment
+  values are added only to the final spawn command. Private-file delivery uses
+  a canonical runtime root, rejects symlinked path components, creates `0700`
+  parent directories and a `0600` create-new file, and retains only a cleanup
+  guard after spawn.
+- The negotiated MCP runtime identity binds the actual redacted credential
+  lease set. Receipts record lease, operation revision, provider reference,
+  target, audience, scope, lifetime, exposure, and expiry without raw values.
+  Daemon validation recomputes that identity before journal insertion.
+- Credentialed server instances are closed at the bounded lease deadline.
+  Normal task close, launch failure, provider failure, cancellation, and drop
+  remove materialized private files; partial materialization also cleans any
+  file and zeroes any value created before the failure.
+- The macOS local-MCP integration test proves that the server cannot see the
+  private file before approval, can read it inside the compiled Seatbelt
+  profile after approval, leaves no raw value in the runtime receipt or daemon
+  journal, and loses the file when its task closes. Separate regressions cover
+  audience/version mismatch, symlink substitution, restrictive modes, late
+  resolution, and cleanup.
+
+The first production Phase 4 boundary is implemented for reviewed remote
+Streamable HTTP MCP servers:
+
+- connection establishment and every remote tool call are different operation
+  kinds with separately bound approval details and durable receipts;
+- endpoint URLs are canonical HTTPS identities without user info, query, or
+  fragments, while OAuth resource, token audience, requested scopes, context,
+  and credential-reference metadata participate in the reviewed endpoint
+  identity;
+- bearer bytes are resolved only after the exact connection operation enters
+  `Dispatching` and are delivered only through the `Authorization` header.
+  Inbound or server-directed token passthrough is not a configuration surface;
+- the Rust HTTP client disables redirects, stateless fallback, expired-session
+  reinitialization, and transparent retries. Tool disconnect and timeout paths
+  preserve a zero-retry `UnknownExecution` receipt instead of silently
+  replaying a possibly completed effect;
+- remote runtime receipts explicitly use `RemoteService` rather than a local
+  sandbox claim, bind the negotiated protocol, server identity, catalog,
+  credential lease, and tool contracts, and are recomputed before journal
+  insertion;
+- Native approval UI shows the exact HTTPS endpoint, OAuth resource, token
+  audience, scopes, credential binding, and opaque remote trust warning before
+  enabling Allow once.
+
+The desktop host now accepts an explicit private `0600` remote-MCP JSON file.
+It compiles every entry into a redacted execution context, registers only an
+allowlisted host-environment or macOS Keychain secret reference, and rejects
+mixed providers, symlinks, public permissions, duplicate identities, secret
+remapping, unknown fields, and unbounded budgets. A real test creates an
+isolated temporary Keychain, resolves its reviewed generic-password item, and
+deletes it without changing the user's login Keychain. The authenticated Agent
+gateway exposes task-scoped
+inventory, connection, and tool-call routes; task close and restart revoke
+pending operations and live clients. A real Agent session integration test
+proves the endpoint and scopes reach the Native approval projection while the
+host environment variable name and token remain absent, and that rejection
+does not resolve the credential.
+
+The first-party Native Agent surface now consumes that authenticated inventory
+directly. It keeps a bounded eight-server redacted projection, exposes the
+configured HTTPS endpoint and requested scopes from the Rust response, and
+shows only the fixed credential-source class (`macOS Keychain`, host
+environment, or reviewed provider), never the Keychain service/account or host
+variable. Negotiated runtime identity and reviewed tool count appear only after
+a server is active. Connect never runs from the view: it posts a server id to
+the Rust gateway, renders the resulting `RemoteMcpConnect` operation through the
+existing approval block, and refreshes active status only after the permission
+broker resolves the decision. The Native client validates and binds the returned
+operation identity, preserves its pending state across background inventory
+polls, and clears that state only after the matching permission request is
+accepted. Invalid, duplicate, non-HTTPS, oversized, or cross-session inventory
+fails closed. A failed Keychain lookup clears only the correlated pending
+operation, keeps the server disconnected, and leaves an actionable sticky
+recovery message through background inventory refreshes. The macOS desktop
+smoke uses a private host config to drive inventory -> Connect -> Reject and a
+second Connect -> Allow -> missing-Keychain recovery through real Native widget
+input; it verifies the button becomes available again and asserts that the
+Keychain service/account are absent from the automation snapshot and error
+stream.
+
+A loopback TLS fixture with a generated local CA exercises the reviewed
+Streamable HTTP client through initialize, tool discovery, one tool call, and
+session close. It rejects missing or incorrect Authorization headers and proves
+the accepted path sends the bearer credential on every MCP request with zero
+redirects and zero transparent retries.
+
+The remote connection identity also binds finite tool-count, response-byte,
+and wall-time budgets. The manager consumes the tool budget before dispatch,
+subtracts actual response bytes and elapsed time from the durable call receipt,
+and refuses a new proposal after exhaustion. The initial remote handler sets
+recursion, model-callback, and child-process budgets to zero, so sampling,
+elicitation, Apps, Tasks, and other nested callbacks are denied rather than
+silently escaping the operation graph. Non-zero nested budgets are rejected
+until those interactions have their own correlated authority implementation.
+
+The implemented remote authentication path consumes a reviewed pre-issued
+bearer credential from the daemon provider registry. Interactive out-of-band
+OAuth acquisition, refresh and incremental scope-upgrade UI are not yet
+implemented and must not be inferred from this evidence.
+
+Linux Secret Service is now a second production desktop credential provider.
+The private host configuration binds each logical secret id to a bounded,
+non-sensitive attribute map and serializes only the fixed
+`linux-secret-service` provider id into execution context and Native inventory.
+At dispatch time the daemon invokes the pinned `/usr/bin/secret-tool` lookup
+with an empty inherited environment, reconstructs only the current UID's
+session-bus address and locale, captures bounded stdout and stderr, and kills
+the complete process group after eight seconds. Exit code 1 with no diagnostic
+is the explicit missing-item result; service, D-Bus, malformed, oversized, and
+timeout failures remain distinct fail-closed broker errors. The Native panel
+labels only `Linux Secret Service` and provides separate missing-item and
+locked/keyring-recovery messages without exposing lookup attributes.
+
+Linux-only fixture tests pin exact argument order, allowlisting, output bounds,
+failure classification, and timeout reaping. An opt-in real test uses the
+desktop Secret Service's non-persistent session collection to store, resolve,
+and clear a temporary item through the installed `secret-tool` implementation.
+
+The general shell authorization helper still rejects credential-bearing plans;
+only daemon-owned MCP adapters have final materialization hooks. Linux Secret
+Service is limited to daemon-owned MCP adapters; interactive OAuth
+acquisition/refresh, authorized non-zero nested interactions, cooperative Level
+3 workers, and external-consumer extraction remain later implementation phases
+and must not be inferred from this slice.
 
 ## Validation gates
 
