@@ -42,6 +42,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     generator_mod.addImport("canvas", sdk.canvas);
+    generator_mod.addImport("json", sdk.json);
     generator_mod.addImport("hyper_term_app", app_mod);
 
     const tests = b.addTest(.{ .root_module = generator_mod });
@@ -49,19 +50,33 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(tests).step);
 
     const generator = b.addExecutable(.{
-        .name = "render-hyper-term-readme",
+        .name = "hyper-term-native-snapshot",
         .root_module = generator_mod,
     });
+
+    const snapshot_update = b.addRunArtifact(generator);
+    snapshot_update.setCwd(b.path("../.."));
+    snapshot_update.addArg("snapshot-update");
+    if (b.args) |args| snapshot_update.addArgs(args) else snapshot_update.addArg("agent-acp-review");
+    const snapshot_update_step = b.step("snapshot-update", "Update one deterministic Native UI snapshot");
+    snapshot_update_step.dependOn(&snapshot_update.step);
+
+    const snapshot_check = b.addRunArtifact(generator);
+    snapshot_check.setCwd(b.path("../.."));
+    snapshot_check.addArgs(&.{ "snapshot-check", "terminal-default", "agent-acp-review" });
+    const snapshot_check_step = b.step("snapshot-check", "Verify all tracked Native UI snapshots");
+    snapshot_check_step.dependOn(&snapshot_check.step);
+
     const run = b.addRunArtifact(generator);
     run.setCwd(b.path("../.."));
-    run.addArg("docs/assets/hyper-term-ui.svg");
+    run.addArgs(&.{ "render-scene", "snapshots/agent-acp-review/scene.json", "docs/assets/hyper-term-ui.svg" });
 
     const render_step = b.step("render-readme", "Render the current Hyper Term Native UI to README SVG");
     render_step.dependOn(&run.step);
 
     const check_run = b.addRunArtifact(generator);
     check_run.setCwd(b.path("../.."));
-    check_run.addArgs(&.{ "--check", "docs/assets/hyper-term-ui.svg" });
+    check_run.addArgs(&.{ "render-scene-check", "snapshots/agent-acp-review/scene.json", "docs/assets/hyper-term-ui.svg" });
     const check_step = b.step("check-readme", "Verify the tracked README SVG matches the current Native UI");
     check_step.dependOn(&check_run.step);
 }
@@ -69,6 +84,7 @@ pub fn build(b: *std.Build) void {
 const SdkModules = struct {
     root: *std.Build.Module,
     canvas: *std.Build.Module,
+    json: *std.Build.Module,
 };
 
 fn nativeSdkModules(
@@ -105,7 +121,7 @@ fn nativeSdkModules(
     root.addImport("platform_info", platform_info);
     root.addImport("json", json);
     root.addImport("canvas", canvas);
-    return .{ .root = root, .canvas = canvas };
+    return .{ .root = root, .canvas = canvas, .json = json };
 }
 
 fn externalModule(
