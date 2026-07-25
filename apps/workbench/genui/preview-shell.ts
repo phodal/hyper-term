@@ -28,11 +28,15 @@ import {
   previewQualityEnvironment,
   rewritePreferenceMediaStyle,
 } from "./preview-environment.ts";
+import {
+  isPreviewLease,
+  type PreviewLease,
+  samePreviewLease,
+} from "../src/genui/preview-message.ts";
 
-interface RenderArtifactMessage {
+interface RenderArtifactMessage extends PreviewLease {
   type: "hyper_term_render_artifact";
   schema_version: 1;
-  channel_token: string;
   artifact: {
     artifact_id: string;
     source_revision: number;
@@ -53,10 +57,9 @@ interface ReplayArtifactMessage extends Omit<RenderArtifactMessage, "type"> {
   };
 }
 
-interface MeasureVisualQualityMessage {
+interface MeasureVisualQualityMessage extends PreviewLease {
   type: "hyper_term_measure_visual_quality";
   schema_version: 1;
-  channel_token: string;
   artifact_id: string;
   source_revision: number;
   capture: VisualQualityMeasureRequest;
@@ -97,7 +100,8 @@ declare global {
 const MAX_ARTIFACT_BYTES = 2 * 1024 * 1024;
 const MAX_RUNTIME_TRACE_BYTES = 32 * 1024;
 const MAX_RUNTIME_TRACE_NAME_BYTES = 128;
-const channelToken = location.hash.slice(1);
+const bootstrapLease = previewLeaseFromLocation(new URL(location.href));
+let activeLease = bootstrapLease;
 const qualityEnvironment = previewQualityEnvironment(new URL(location.href));
 if (qualityEnvironment) applyPreviewQualityEnvironment(qualityEnvironment);
 let runtimeTraceStreamId = crypto.randomUUID();
@@ -240,7 +244,9 @@ globalThis.__HYPER_EFFECT__ = async <T>(
 };
 
 globalThis.addEventListener("message", (event: MessageEvent<unknown>) => {
+  if (event.source !== globalThis.parent) return;
   if (isRenderMessage(event.data)) {
+    activeLease = previewLeaseOf(event.data);
     void render(event.data);
   } else if (isVisualQualityMeasureMessage(event.data)) {
     void captureVisualQuality(event.data);
@@ -260,10 +266,17 @@ report("hyper_term_preview_boot");
 if (globalThis.__HYPER_BOOTSTRAP_ARTIFACT__) {
   const artifact = globalThis.__HYPER_BOOTSTRAP_ARTIFACT__;
   globalThis.__HYPER_BOOTSTRAP_ARTIFACT__ = undefined;
+  activeLease = {
+    ...activeLease,
+    renderer_generation: activeLease.renderer_generation + 1,
+    lease_token: crypto.randomUUID(),
+    block_id: artifact.artifact_id,
+    block_revision: artifact.source_revision,
+  };
   void render({
     type: "hyper_term_render_artifact",
     schema_version: 1,
-    channel_token: artifact.artifact_id,
+    ...activeLease,
     artifact,
   });
 }
@@ -469,18 +482,21 @@ function isRenderMessage(
   value: unknown,
 ): value is RenderArtifactMessage | ReplayArtifactMessage {
   if (!value || typeof value !== "object") return false;
-  const message = value as {
+  const message = value as Partial<PreviewLease> & {
     type?: string;
     schema_version?: number;
-    channel_token?: string;
     artifact?: Partial<RenderArtifactMessage["artifact"]>;
     replay?: Partial<ReplayArtifactMessage["replay"]>;
   };
   return (message.type === "hyper_term_render_artifact" ||
     message.type === "hyper_term_replay_artifact") &&
     message.schema_version === 1 &&
-    message.channel_token === channelToken &&
+    isPreviewLease(value) &&
     typeof message.artifact?.artifact_id === "string" &&
+    message.block_id === message.artifact.artifact_id &&
+    Number.isSafeInteger(message.artifact.source_revision) &&
+    message.block_revision === message.artifact.source_revision &&
+    canAdoptPreviewLease(value) &&
     typeof message.artifact.bundle === "string" &&
     typeof message.artifact.css === "string" &&
     typeof message.artifact.source_map === "string" &&
@@ -499,7 +515,8 @@ function isVisualQualityMeasureMessage(
   if (!value || typeof value !== "object") return false;
   const message = value as Partial<MeasureVisualQualityMessage>;
   return message.type === "hyper_term_measure_visual_quality" &&
-    message.schema_version === 1 && message.channel_token === channelToken &&
+    message.schema_version === 1 && isPreviewLease(value) &&
+    samePreviewLease(value, activeLease) &&
     typeof message.artifact_id === "string" &&
     Number.isSafeInteger(message.source_revision) &&
     message.source_revision! > 0 &&
@@ -539,9 +556,53 @@ function validTraceName(value: string): boolean {
 
 function report(type: string, detail: Record<string, unknown> = {}): void {
   globalThis.parent.postMessage(
-    { type, schema_version: 1, channel_token: channelToken, ...detail },
+    { type, schema_version: 1, ...activeLease, ...detail },
     "*",
   );
+}
+
+function previewLeaseFromLocation(url: URL): PreviewLease {
+  const candidate = {
+    channel_token: url.hash.slice(1),
+    surface_id: url.searchParams.get("surface_id") ?? "",
+    renderer_generation: Number(
+      url.searchParams.get("renderer_generation"),
+    ),
+    lease_token: url.searchParams.get("lease_token") ?? "",
+    block_id: url.searchParams.get("block_id") ?? "",
+    block_revision: Number(url.searchParams.get("block_revision")),
+  };
+  if (isPreviewLease(candidate)) return candidate;
+  const surfaceId = `standalone-preview-${crypto.randomUUID()}`;
+  return {
+    channel_token: crypto.randomUUID(),
+    surface_id: surfaceId,
+    renderer_generation: 1,
+    lease_token: crypto.randomUUID(),
+    block_id: surfaceId,
+    block_revision: 1,
+  };
+}
+
+function canAdoptPreviewLease(next: PreviewLease): boolean {
+  if (
+    next.channel_token !== bootstrapLease.channel_token ||
+    next.surface_id !== bootstrapLease.surface_id ||
+    next.renderer_generation < activeLease.renderer_generation
+  ) return false;
+  return next.renderer_generation > activeLease.renderer_generation ||
+    samePreviewLease(next, activeLease);
+}
+
+function previewLeaseOf(value: PreviewLease): PreviewLease {
+  return {
+    channel_token: value.channel_token,
+    surface_id: value.surface_id,
+    renderer_generation: value.renderer_generation,
+    lease_token: value.lease_token,
+    block_id: value.block_id,
+    block_revision: value.block_revision,
+  };
 }
 
 function clearRuntimeError(): void {

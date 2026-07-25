@@ -7,7 +7,12 @@ import {
   useState,
 } from "react";
 import type { VisualCaptureObservation } from "../../genui/visual-quality-measure.ts";
-import { parsePreviewMessage } from "../genui/preview-message.ts";
+import {
+  applyPreviewLeaseToUrl,
+  createPreviewLease,
+  parsePreviewMessage,
+  type PreviewLease,
+} from "../genui/preview-message.ts";
 import {
   type AcceptedRenderPayload,
   VisualQualityClient,
@@ -120,7 +125,7 @@ const CAPTURE_MATRIX = [
 interface CaptureRun {
   payload: AcceptedRenderPayload;
   index: number;
-  channel: string;
+  lease: PreviewLease;
   captures: VisualCaptureObservation[];
 }
 
@@ -141,6 +146,20 @@ export function VisualQualityGate(props: VisualQualityContext) {
   const renderSent = useRef<string | undefined>(undefined);
   const measureSent = useRef<string | undefined>(undefined);
   const submitController = useRef<AbortController | undefined>(undefined);
+  const captureSurface = useRef(`quality-gate-${crypto.randomUUID()}`).current;
+  const captureGeneration = useRef(0);
+
+  const createCaptureLease = useCallback((payload: AcceptedRenderPayload) => {
+    const channel = crypto.randomUUID();
+    const lease = createPreviewLease(
+      channel,
+      captureSurface,
+      payload.artifact_id,
+      payload.source_revision,
+    );
+    captureGeneration.current += 1;
+    return { ...lease, renderer_generation: captureGeneration.current };
+  }, [captureSurface]);
 
   const beginCapture = useCallback(async () => {
     submitController.current?.abort();
@@ -157,7 +176,7 @@ export function VisualQualityGate(props: VisualQualityContext) {
       setRun({
         payload,
         index: 0,
-        channel: crypto.randomUUID(),
+        lease: createCaptureLease(payload),
         captures: [],
       });
     } catch (captureError) {
@@ -165,18 +184,18 @@ export function VisualQualityGate(props: VisualQualityContext) {
       setStatus("failed");
       setError(messageOf(captureError));
     }
-  }, [client]);
+  }, [client, createCaptureLease]);
 
   const sendAcceptedArtifact = useCallback((captureRun: CaptureRun) => {
     const target = iframe.current?.contentWindow;
     const renderKey =
-      `${captureRun.channel}:${captureRun.payload.artifact_id}:${captureRun.payload.source_revision}`;
+      `${captureRun.lease.lease_token}:${captureRun.payload.artifact_id}:${captureRun.payload.source_revision}`;
     if (!target || renderSent.current === renderKey) return;
     renderSent.current = renderKey;
     target.postMessage({
       type: "hyper_term_render_artifact",
       schema_version: 1,
-      channel_token: captureRun.channel,
+      ...captureRun.lease,
       artifact: captureRun.payload,
     }, "*");
   }, []);
@@ -208,7 +227,7 @@ export function VisualQualityGate(props: VisualQualityContext) {
     if (!run) return;
     const receive = (event: MessageEvent) => {
       if (event.source !== iframe.current?.contentWindow) return;
-      const message = parsePreviewMessage(event.data, run.channel);
+      const message = parsePreviewMessage(event.data, run.lease);
       if (!message) return;
       if (message.type === "hyper_term_preview_boot") {
         sendAcceptedArtifact(run);
@@ -225,7 +244,7 @@ export function VisualQualityGate(props: VisualQualityContext) {
         iframe.current?.contentWindow?.postMessage({
           type: "hyper_term_measure_visual_quality",
           schema_version: 1,
-          channel_token: run.channel,
+          ...run.lease,
           artifact_id: run.payload.artifact_id,
           source_revision: run.payload.source_revision,
           capture: {
@@ -280,7 +299,7 @@ export function VisualQualityGate(props: VisualQualityContext) {
         setRun({
           ...run,
           index: nextIndex,
-          channel: crypto.randomUUID(),
+          lease: createCaptureLease(run.payload),
           captures,
         });
         return;
@@ -300,13 +319,13 @@ export function VisualQualityGate(props: VisualQualityContext) {
     };
     globalThis.addEventListener("message", receive);
     return () => globalThis.removeEventListener("message", receive);
-  }, [client, run, sendAcceptedArtifact]);
+  }, [client, createCaptureLease, run, sendAcceptedArtifact]);
 
   useEffect(() => () => submitController.current?.abort(), []);
 
   const capture = run ? CAPTURE_MATRIX[run.index] : undefined;
   const previewUrl = capture && run
-    ? visualQualityPreviewUrl(capture, run.channel)
+    ? visualQualityPreviewUrl(capture, run.lease)
     : undefined;
   const blocking =
     report?.findings.filter((finding) => finding.severity === "blocking") ?? [];
@@ -364,7 +383,7 @@ export function VisualQualityGate(props: VisualQualityContext) {
       )}
       {capture && previewUrl && (
         <iframe
-          key={run?.channel}
+          key={run?.lease.lease_token}
           ref={iframe}
           className="visual-quality-capture-frame"
           title={`Visual quality capture ${capture.id}`}
@@ -399,7 +418,7 @@ function qualityLabel(
 
 function visualQualityPreviewUrl(
   capture: (typeof CAPTURE_MATRIX)[number],
-  channel: string,
+  lease: PreviewLease,
 ): string {
   const url = new URL("./genui/preview.html", document.baseURI);
   url.searchParams.set("quality_color_scheme", capture.colorScheme);
@@ -407,7 +426,7 @@ function visualQualityPreviewUrl(
     "quality_reduced_motion",
     capture.reducedMotion ? "reduce" : "no-preference",
   );
-  url.hash = channel;
+  applyPreviewLeaseToUrl(url, lease);
   return url.href;
 }
 

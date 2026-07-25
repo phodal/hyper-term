@@ -14,7 +14,13 @@ import {
   type RuntimeTraceEvent,
   type RuntimeTraceInput,
 } from "../runtime-trace-client.ts";
-import { parsePreviewMessage } from "../genui/preview-message.ts";
+import {
+  applyPreviewLeaseToUrl,
+  createPreviewLease,
+  parsePreviewMessage,
+  type PreviewLease,
+  rotatePreviewLease,
+} from "../genui/preview-message.ts";
 import { GenUiPerformanceTracker } from "../genui/performance.ts";
 import { isReplayBoundary } from "../genui/runtime-replay.ts";
 import type { EditorLanguageService } from "../editor-language-service.ts";
@@ -208,9 +214,16 @@ export function GenUiStudio({
   const latestEditStartedAt = useRef(performance.now());
   const previewFrame = useRef<HTMLIFrameElement | null>(null);
   const previewChannel = useRef(crypto.randomUUID()).current;
+  const bootstrapPreviewLeaseRef = useRef<PreviewLease | null>(null);
+  bootstrapPreviewLeaseRef.current ??= createPreviewLease(
+    previewChannel,
+    `artifact-preview-${crypto.randomUUID()}`,
+  );
+  const bootstrapPreviewLease = bootstrapPreviewLeaseRef.current;
+  const activePreviewLease = useRef(bootstrapPreviewLease);
   const revision = useRef(initialRevision);
   const previewUrl = new URL("./genui/preview.html", document.baseURI);
-  previewUrl.hash = previewChannel;
+  applyPreviewLeaseToUrl(previewUrl, bootstrapPreviewLease);
   const source = files[activePath] ?? "";
   const baselineSource = baselineFiles[activePath] ?? "";
   const languageService = useMemo(
@@ -253,7 +266,19 @@ export function GenUiStudio({
   useEffect(() => {
     function receivePreviewEvent(event: MessageEvent) {
       if (event.source !== previewFrame.current?.contentWindow) return;
-      const message = parsePreviewMessage(event.data, previewChannel);
+      let message = parsePreviewMessage(
+        event.data,
+        activePreviewLease.current,
+      );
+      if (!message) {
+        const bootstrapMessage = parsePreviewMessage(
+          event.data,
+          bootstrapPreviewLease,
+        );
+        if (bootstrapMessage?.type === "hyper_term_preview_boot") {
+          message = bootstrapMessage;
+        }
+      }
       if (!message) return;
       if (message.type === "hyper_term_preview_boot") {
         setPreviewRuntime("booting runtime");
@@ -335,15 +360,30 @@ export function GenUiStudio({
     }
     globalThis.addEventListener("message", receivePreviewEvent);
     return () => globalThis.removeEventListener("message", receivePreviewEvent);
-  }, [accepted, baselineFiles, onRuntimeTrace, previewChannel]);
+  }, [
+    accepted,
+    baselineFiles,
+    bootstrapPreviewLease,
+    onRuntimeTrace,
+  ]);
 
   useEffect(() => {
     if (!accepted || previewBoot === 0) return;
     setPreviewRuntime("loading artifact");
+    if (
+      activePreviewLease.current.block_id !== accepted.artifact_id ||
+      activePreviewLease.current.block_revision !== accepted.source_revision
+    ) {
+      activePreviewLease.current = rotatePreviewLease(
+        activePreviewLease.current,
+        accepted.artifact_id,
+        accepted.source_revision,
+      );
+    }
     previewFrame.current?.contentWindow?.postMessage({
       type: "hyper_term_render_artifact",
       schema_version: 1,
-      channel_token: previewChannel,
+      ...activePreviewLease.current,
       artifact: {
         artifact_id: accepted.artifact_id,
         source_revision: accepted.source_revision,
@@ -353,7 +393,7 @@ export function GenUiStudio({
         source_map: accepted.source_map,
       },
     }, "*");
-  }, [accepted, previewBoot, previewChannel]);
+  }, [accepted, previewBoot]);
 
   useEffect(() => {
     setRuntimeDiagnostic(undefined);
@@ -533,7 +573,7 @@ export function GenUiStudio({
     previewFrame.current?.contentWindow?.postMessage({
       type: "hyper_term_replay_artifact",
       schema_version: 1,
-      channel_token: previewChannel,
+      ...activePreviewLease.current,
       artifact: {
         artifact_id: accepted.artifact_id,
         source_revision: accepted.source_revision,
@@ -559,7 +599,7 @@ export function GenUiStudio({
     previewFrame.current?.contentWindow?.postMessage({
       type: "hyper_term_render_artifact",
       schema_version: 1,
-      channel_token: previewChannel,
+      ...activePreviewLease.current,
       artifact: {
         artifact_id: accepted.artifact_id,
         source_revision: accepted.source_revision,

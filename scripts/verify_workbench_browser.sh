@@ -104,6 +104,13 @@ grep -q 'tab "Time Travel"' <<<"$verify_snapshot"
 grep -q 'Iframe "Accepted Agentic UI artifact"' <<<"$verify_snapshot"
 grep -q 'heading "Verification complete"' <<<"$verify_snapshot"
 
+# The preview URL carries only its bootstrap lease. Once the accepted artifact
+# is mounted, replaying that old generation must be silent: it cannot replace
+# the artifact or produce a runtime response under the expired lease.
+verify_stale_lease=$(agent-browser --session "$verify_session" eval \
+  'new Promise((resolve)=>{const frame=document.querySelector("iframe[title=\"Accepted Agentic UI artifact\"]");if(!frame?.contentWindow){resolve("FAIL:no-frame");return;}const url=new URL(frame.src);const stale={channel_token:url.hash.slice(1),surface_id:url.searchParams.get("surface_id"),renderer_generation:Number(url.searchParams.get("renderer_generation")),lease_token:url.searchParams.get("lease_token"),block_id:url.searchParams.get("block_id"),block_revision:Number(url.searchParams.get("block_revision"))};let escaped=false;const receive=(event)=>{if(event.source===frame.contentWindow&&event.data?.lease_token===stale.lease_token&&event.data?.type!=="hyper_term_preview_boot")escaped=true;};window.addEventListener("message",receive);frame.contentWindow.postMessage({type:"hyper_term_render_artifact",schema_version:1,...stale,artifact:{artifact_id:stale.block_id,source_revision:stale.block_revision,content_digest:"0".repeat(64),bundle:"throw new Error(\"expired lease executed\")",css:"",source_map:"{}"}},"*");setTimeout(()=>{window.removeEventListener("message",receive);resolve(escaped?"FAIL:expired-lease-response":"OK");},150);})')
+grep -q '"OK"' <<<"$verify_stale_lease"
+
 # System appearance must retheme the trusted Workbench and CodeMirror in
 # place. Preserve a DOM marker so a passing palette assertion cannot hide an
 # editor remount that would discard selection, undo history, or local draft.

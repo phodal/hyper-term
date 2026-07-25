@@ -10,10 +10,19 @@ import type { VisualCaptureObservation } from "../../genui/visual-quality-measur
 
 export const MAX_PREVIEW_MESSAGE_BYTES = 64 * 1024;
 const MAX_ARTIFACT_ID_BYTES = 128;
+const MAX_RENDERER_ID_BYTES = 128;
 
-interface PreviewMessageBase {
-  schema_version: 1;
+export interface PreviewLease {
   channel_token: string;
+  surface_id: string;
+  renderer_generation: number;
+  lease_token: string;
+  block_id: string;
+  block_revision: number;
+}
+
+interface PreviewMessageBase extends PreviewLease {
+  schema_version: 1;
 }
 
 export interface PreviewBootMessage extends PreviewMessageBase {
@@ -62,19 +71,19 @@ export type PreviewMessage =
 
 export function parsePreviewMessage(
   value: unknown,
-  channelToken: string,
+  expectedLease: PreviewLease,
 ): PreviewMessage | undefined {
   if (!boundedJsonRecord(value)) return undefined;
   if (
-    value.schema_version !== 1 || value.channel_token !== channelToken ||
-    typeof value.type !== "string"
+    value.schema_version !== 1 || typeof value.type !== "string" ||
+    !isPreviewLease(value) || !samePreviewLease(value, expectedLease)
   ) return undefined;
 
   if (value.type === "hyper_term_preview_boot") {
     return {
       type: value.type,
       schema_version: 1,
-      channel_token: channelToken,
+      ...expectedLease,
     };
   }
   if (!validArtifactContext(value)) return undefined;
@@ -108,6 +117,87 @@ export function parsePreviewMessage(
     sha256(value.artifact_digest) && validVisualObservation(value.observation)
   ) return value as unknown as PreviewQualityCaptureMessage;
   return undefined;
+}
+
+export function createPreviewLease(
+  channelToken: string,
+  surfaceId: string,
+  blockId = surfaceId,
+  blockRevision = 1,
+): PreviewLease {
+  const lease = {
+    channel_token: channelToken,
+    surface_id: surfaceId,
+    renderer_generation: 1,
+    lease_token: crypto.randomUUID(),
+    block_id: blockId,
+    block_revision: blockRevision,
+  };
+  if (!isPreviewLease(lease)) {
+    throw new Error("preview lease identity is invalid");
+  }
+  return lease;
+}
+
+export function rotatePreviewLease(
+  current: PreviewLease,
+  blockId: string,
+  blockRevision: number,
+): PreviewLease {
+  if (current.renderer_generation >= Number.MAX_SAFE_INTEGER) {
+    throw new Error("preview renderer generation exhausted");
+  }
+  const lease = {
+    ...current,
+    renderer_generation: current.renderer_generation + 1,
+    lease_token: crypto.randomUUID(),
+    block_id: blockId,
+    block_revision: blockRevision,
+  };
+  if (!isPreviewLease(lease)) {
+    throw new Error("preview lease identity is invalid");
+  }
+  return lease;
+}
+
+export function applyPreviewLeaseToUrl(
+  url: URL,
+  lease: PreviewLease,
+): void {
+  url.searchParams.set("surface_id", lease.surface_id);
+  url.searchParams.set(
+    "renderer_generation",
+    String(lease.renderer_generation),
+  );
+  url.searchParams.set("lease_token", lease.lease_token);
+  url.searchParams.set("block_id", lease.block_id);
+  url.searchParams.set("block_revision", String(lease.block_revision));
+  url.hash = lease.channel_token;
+}
+
+export function isPreviewLease(
+  value: unknown,
+): value is PreviewLease {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const lease = value as Record<string, unknown>;
+  return boundedString(lease.channel_token, MAX_RENDERER_ID_BYTES) &&
+    boundedString(lease.surface_id, MAX_RENDERER_ID_BYTES) &&
+    positiveSafeInteger(lease.renderer_generation) &&
+    boundedString(lease.lease_token, MAX_RENDERER_ID_BYTES) &&
+    boundedString(lease.block_id, MAX_RENDERER_ID_BYTES) &&
+    positiveSafeInteger(lease.block_revision);
+}
+
+export function samePreviewLease(
+  actual: PreviewLease,
+  expected: PreviewLease,
+): boolean {
+  return actual.channel_token === expected.channel_token &&
+    actual.surface_id === expected.surface_id &&
+    actual.renderer_generation === expected.renderer_generation &&
+    actual.lease_token === expected.lease_token &&
+    actual.block_id === expected.block_id &&
+    actual.block_revision === expected.block_revision;
 }
 
 function validVisualObservation(value: unknown): boolean {

@@ -1,51 +1,61 @@
 import { assertEquals } from "@std/assert";
 import {
+  createPreviewLease,
   MAX_PREVIEW_MESSAGE_BYTES,
   parsePreviewMessage,
+  rotatePreviewLease,
 } from "./preview-message.ts";
 
 const channel = "3ebaf681-975e-45ca-8c23-a5648b6611f9";
 const artifact = "6570277e-e3ee-4bf8-a830-696d7abfeb8f";
+const lease = {
+  channel_token: channel,
+  surface_id: "artifact-preview-main",
+  renderer_generation: 4,
+  lease_token: "277beef1-9ee5-497c-84c1-423ecc91dcb3",
+  block_id: artifact,
+  block_revision: 3,
+};
 
 Deno.test("preview messages accept only the bounded channel-bound vocabulary", () => {
   assertEquals(
     parsePreviewMessage({
       type: "hyper_term_preview_boot",
       schema_version: 1,
-      channel_token: channel,
-    }, channel)?.type,
+      ...lease,
+    }, lease)?.type,
     "hyper_term_preview_boot",
   );
   assertEquals(
     parsePreviewMessage({
       type: "hyper_term_preview_ready",
       schema_version: 1,
-      channel_token: channel,
+      ...lease,
       artifact_id: artifact,
       source_revision: 3,
       replay: true,
       target_event_sequence: 9,
-    }, channel)?.type,
+    }, lease)?.type,
     "hyper_term_preview_ready",
   );
   assertEquals(
     parsePreviewMessage({
       type: "hyper_term_preview_error",
       schema_version: 1,
-      channel_token: channel,
+      ...lease,
       artifact_id: artifact,
       source_revision: 3,
       message: "bounded failure",
       generated_line: 2,
       generated_column: 4,
-    }, channel)?.type,
+    }, lease)?.type,
     "hyper_term_preview_error",
   );
   assertEquals(
     parsePreviewMessage({
       type: "hyper_term_preview_trace",
       schema_version: 1,
-      channel_token: channel,
+      ...lease,
       artifact_id: artifact,
       source_revision: 3,
       event: {
@@ -56,14 +66,14 @@ Deno.test("preview messages accept only the bounded channel-bound vocabulary", (
         name: "security.probe",
         payload: { denied: true },
       },
-    }, channel)?.type,
+    }, lease)?.type,
     "hyper_term_preview_trace",
   );
   assertEquals(
     parsePreviewMessage({
       type: "hyper_term_preview_quality_capture",
       schema_version: 1,
-      channel_token: channel,
+      ...lease,
       artifact_id: artifact,
       source_revision: 3,
       artifact_digest: "a".repeat(64),
@@ -98,14 +108,14 @@ Deno.test("preview messages accept only the bounded channel-bound vocabulary", (
         semantic_digest: "b".repeat(64),
         samples: [],
       },
-    }, channel)?.type,
+    }, lease)?.type,
     "hyper_term_preview_quality_capture",
   );
   assertEquals(
     parsePreviewMessage({
       type: "hyper_term_preview_quality_capture",
       schema_version: 1,
-      channel_token: channel,
+      ...lease,
       artifact_id: artifact,
       source_revision: 3,
       artifact_digest: "a".repeat(64),
@@ -140,7 +150,7 @@ Deno.test("preview messages accept only the bounded channel-bound vocabulary", (
         semantic_digest: "b".repeat(64),
         samples: [],
       },
-    }, channel)?.type,
+    }, lease)?.type,
     "hyper_term_preview_quality_capture",
   );
 });
@@ -156,26 +166,27 @@ Deno.test("hostile preview envelopes fail closed without throwing", () => {
     {
       type: "hyper_term_preview_boot",
       schema_version: 1,
+      ...lease,
       channel_token: "wrong",
     },
     {
       type: "hyper_term_preview_ready",
       schema_version: 2,
-      channel_token: channel,
+      ...lease,
       artifact_id: artifact,
       source_revision: 1,
     },
     {
       type: "hyper_term_preview_ready",
       schema_version: 1,
-      channel_token: channel,
+      ...lease,
       artifact_id: artifact,
       source_revision: -1,
     },
     {
       type: "hyper_term_preview_trace",
       schema_version: 1,
-      channel_token: channel,
+      ...lease,
       artifact_id: artifact,
       source_revision: 1,
       event: { kind: "checkpoint" },
@@ -183,7 +194,7 @@ Deno.test("hostile preview envelopes fail closed without throwing", () => {
     {
       type: "hyper_term_preview_quality_capture",
       schema_version: 1,
-      channel_token: channel,
+      ...lease,
       artifact_id: artifact,
       source_revision: 1,
       artifact_digest: "not-a-digest",
@@ -192,11 +203,40 @@ Deno.test("hostile preview envelopes fail closed without throwing", () => {
     {
       type: "hyper_term_preview_boot",
       schema_version: 1,
-      channel_token: channel,
+      ...lease,
       padding: "x".repeat(MAX_PREVIEW_MESSAGE_BYTES),
     },
   ];
   for (const value of rejected) {
-    assertEquals(parsePreviewMessage(value, channel), undefined);
+    assertEquals(parsePreviewMessage(value, lease), undefined);
   }
+});
+
+Deno.test("stale or cross-block renderer leases fail closed", () => {
+  const message = {
+    type: "hyper_term_preview_ready",
+    schema_version: 1,
+    ...lease,
+    artifact_id: artifact,
+    source_revision: 3,
+  };
+  const rejectedLeases = [
+    { ...lease, renderer_generation: lease.renderer_generation - 1 },
+    { ...lease, lease_token: "expired-lease" },
+    { ...lease, surface_id: "artifact-preview-other" },
+    { ...lease, block_id: "different-block" },
+    { ...lease, block_revision: lease.block_revision + 1 },
+  ];
+  for (const expected of rejectedLeases) {
+    assertEquals(parsePreviewMessage(message, expected), undefined);
+  }
+
+  const bootstrap = createPreviewLease(channel, "artifact-preview-test");
+  const rotated = rotatePreviewLease(bootstrap, artifact, 3);
+  assertEquals(rotated.renderer_generation, 2);
+  assertEquals(rotated.block_id, artifact);
+  assertEquals(rotated.block_revision, 3);
+  assertEquals(rotated.surface_id, bootstrap.surface_id);
+  assertEquals(rotated.channel_token, bootstrap.channel_token);
+  assertEquals(rotated.lease_token === bootstrap.lease_token, false);
 });
