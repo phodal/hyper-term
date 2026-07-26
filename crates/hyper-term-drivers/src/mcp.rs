@@ -414,6 +414,7 @@ impl McpAgentServer {
                 .map(|value| (*value).into())
                 .collect(),
             payload_sha256: sha256_value(&payload)?,
+            allow_once_available: true,
             thread_id: None,
             turn_id: None,
             item_id: None,

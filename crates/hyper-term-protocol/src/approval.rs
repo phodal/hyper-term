@@ -86,6 +86,11 @@ pub enum ApprovalActionDetail {
         arguments_digest: McpArgumentsDigest,
         proposal_digest: String,
     },
+    ProviderPermission {
+        method: String,
+        payload_digest: String,
+        allow_once_available: bool,
+    },
     Opaque {
         kind: String,
         payload_digest: String,

@@ -455,7 +455,7 @@ test "Agent system notices remain one line until explicitly expanded" {
     try testing.expect(containsText(tree.root, "Provider restored a bounded session notice."));
 }
 
-test "unsupported and diagnostic Rust blocks render as inert Native diagnostics" {
+test "session header tasks stay out of the timeline while unsupported blocks remain inert diagnostics" {
     const agent_url = "http://127.0.0.1:55321/?token=abcdef0123456789abcdef0123456789";
     var model = main.initialModelWithServices("", agent_url);
     var fx = main.Effects.init(testing.allocator);
@@ -470,7 +470,7 @@ test "unsupported and diagnostic Rust blocks render as inert Native diagnostics"
         .status = 200,
         .body =
         \\{"status":"completed","document":{"revision":8,"blocks":[
-        \\  {"schema_version":3,"block_id":"00000000-0000-4000-8000-000000000071","block_revision":1,"kind":"task","render_slot":"session_header","trust_class":"trusted_chrome","lifecycle":"running","attention":"none","payload":{"type":"task","title":"Bounded task"}},
+        \\  {"schema_version":4,"block_id":"00000000-0000-4000-8000-000000000071","block_revision":1,"kind":"task","render_slot":"session_header","trust_class":"trusted_chrome","lifecycle":"running","attention":"none","payload":{"type":"task","title":"Bounded task"}},
         \\  {"schema_version":3,"block_id":"00000000-0000-4000-8000-000000000072","block_revision":2,"kind":"receipt","render_slot":"timeline","trust_class":"trusted_chrome","lifecycle":"succeeded","attention":"none","payload":{"type":"operation_receipt","executor":"hyper-term-daemon","succeeded":true,"outcome":"succeeded","summary":"Receipt evidence"}},
         \\  {"schema_version":3,"block_id":"00000000-0000-4000-8000-000000000073","block_revision":3,"kind":"terminal","render_slot":"timeline","trust_class":"trusted_chrome","lifecycle":"running","attention":"none","payload":{"type":"terminal","terminal_id":"77777777-7777-4777-8777-777777777777","command":"cargo test","byte_count":4096}},
         \\  {"schema_version":3,"block_id":"00000000-0000-4000-8000-000000000074","block_revision":1,"kind":"review","render_slot":"attention","trust_class":"trusted_chrome","lifecycle":"succeeded","attention":"review_ready","payload":{"type":"review","summary":"Review is ready"}},
@@ -480,17 +480,16 @@ test "unsupported and diagnostic Rust blocks render as inert Native diagnostics"
         ,
     } }, &fx);
 
-    try testing.expectEqual(@as(usize, 6), model.agentBlocks().len);
+    try testing.expectEqual(@as(usize, 5), model.agentBlocks().len);
     for (model.agentBlocks()) |*block| {
         try testing.expect(block.isDiagnostic());
         try testing.expect(std.mem.indexOf(u8, block.content(), "exposes no actions") != null);
     }
-    try testing.expect(std.mem.indexOf(u8, model.agentBlocks()[0].content(), "title: Bounded task") != null);
-    try testing.expect(std.mem.indexOf(u8, model.agentBlocks()[1].content(), "Receipt evidence") != null);
-    try testing.expect(std.mem.indexOf(u8, model.agentBlocks()[2].content(), "terminal_id:") != null);
-    try testing.expect(std.mem.indexOf(u8, model.agentBlocks()[3].content(), "Review is ready") != null);
-    try testing.expect(std.mem.indexOf(u8, model.agentBlocks()[4].content(), "daemon_protocol") != null);
-    try testing.expect(std.mem.indexOf(u8, model.agentBlocks()[5].content(), "schema_version: 99") != null);
+    try testing.expect(std.mem.indexOf(u8, model.agentBlocks()[0].content(), "Receipt evidence") != null);
+    try testing.expect(std.mem.indexOf(u8, model.agentBlocks()[1].content(), "terminal_id:") != null);
+    try testing.expect(std.mem.indexOf(u8, model.agentBlocks()[2].content(), "Review is ready") != null);
+    try testing.expect(std.mem.indexOf(u8, model.agentBlocks()[3].content(), "daemon_protocol") != null);
+    try testing.expect(std.mem.indexOf(u8, model.agentBlocks()[4].content(), "schema_version: 99") != null);
 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -907,6 +906,42 @@ test "ACP Tier 2 terminal approvals expose the Rust-backed Allow once action" {
     );
 }
 
+test "bound ACP provider permission exposes an Allow once decision" {
+    const agent_url = "http://127.0.0.1:55321/?token=abcdef0123456789abcdef0123456789";
+    var model = main.initialModelWithServices("", agent_url);
+    var fx = main.Effects.init(testing.allocator);
+    defer fx.deinit();
+    fx.executor = .fake;
+
+    main.update(&model, .choose_agent, &fx);
+    model.session_slots[1].agent_connection = .ready;
+    model.agent_snapshot_in_flight_session_id = 2;
+    main.update(&model, .{ .agent_snapshot_received = .{
+        .key = main.agent_snapshot_effect_key_base + 2,
+        .status = 200,
+        .body =
+        \\{"status":"waiting_approval","pending_operation_id":"17171717-1717-4717-8717-171717171717","document":{"blocks":[
+        \\  {"block_id":"00000000-0000-4000-8000-000000000081","block_revision":1,"kind":"operation","trust_class":"trusted_chrome","payload":{"type":"operation","operation_id":"17171717-1717-4717-8717-171717171717","kind":{"other":"agent_shell"},"summary":"Read the requested skill file","risk":"external_effect","required_capabilities":["shell"],"state":"waiting_human"}},
+        \\  {"block_id":"00000000-0000-4000-8000-000000000082","block_revision":1,"kind":"approval","trust_class":"trusted_chrome","payload":{"type":"approval","operation_id":"17171717-1717-4717-8717-171717171717","operation_revision":1,"approval":{"detail":{"schema_version":1,"operation_id":"17171717-1717-4717-8717-171717171717","operation_revision":1,"action_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","action":{"type":"provider_permission","method":"session/request_permission","payload_digest":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","allow_once_available":true},"risk":"external_effect","effective_capabilities":["shell"],"opaque_effect":true},"detail_digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"prompt":"Allow this exact operation once?","options":["allow_once","reject_once","cancelled"],"decision":null}}
+        \\]}}
+        ,
+    } }, &fx);
+
+    const approval = &model.agentBlocks()[1];
+    try testing.expect(approval.isAgentProviderReview());
+    try testing.expect(approval.canAllowOnce());
+    try testing.expect(std.mem.indexOf(u8, approval.approvalDetail(), "still-pending request") != null);
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const tree = try buildTree(arena_state.allocator(), &model);
+    const allow = findByText(tree.root, .button, "Allow once").?;
+    try testing.expect(!containsText(tree.root, "Allow is disabled"));
+    main.update(&model, tree.msgForPointer(allow.id, .up).?, &fx);
+    const request = fx.pendingFetchAt(pendingFetchIndexByKey(&fx, main.agent_permission_effect_key_base + 2).?).?;
+    try testing.expect(std.mem.indexOf(u8, request.body, "\"decision\":\"allow_once\"") != null);
+}
+
 test "resolved Agent approval names Allow once explicitly" {
     const terminal_url = "http://127.0.0.1:47437/?token=0123456789abcdef0123456789abcdef";
     const agent_url = "http://127.0.0.1:55321/?token=abcdef0123456789abcdef0123456789";
@@ -1133,7 +1168,7 @@ test "tabs expose close controls and close the active session like a desktop ter
 
     var tree = try buildTree(arena, &model);
     try testing.expect(findByLabel(tree.root, "Show all open tabs") != null);
-    try testing.expect(findByLabel(tree.root, "Close zsh 1") == null);
+    try testing.expect(findByLabel(tree.root, "Close zsh 1") != null);
     try testing.expect(findByLabel(tree.root, "Close zsh 2") == null);
     const close_agent = findByLabel(tree.root, "Close Codex 3").?;
     main.update(&model, tree.msgForPointer(close_agent.id, .up).?, &fx);
@@ -1177,8 +1212,9 @@ test "tab overflow keeps the active session and new-session controls reachable a
 
     try testing.expectEqual(main.max_sessions, model.openSessions().len);
     try testing.expect(model.hasSessionOverflow());
-    try testing.expectEqual(@as(usize, 1), model.inlineSessions().len);
-    try testing.expectEqual(@as(u8, 8), model.inlineSessions()[0].id);
+    model.surface_width = main.window_min_width;
+    try testing.expectEqual(@as(usize, 1), model.inlineSessionCount());
+    try testing.expectEqual(@as(u8, 8), model.inlineSessionAt(0).?.id);
 
     var tree = try buildTree(arena, &model);
     try testing.expect(findByLabel(tree.root, "Close zsh 8") != null);
@@ -1211,6 +1247,30 @@ test "tab overflow keeps the active session and new-session controls reachable a
         .min_size = sweep.min_size,
         .default_size = sweep.default_size,
     });
+}
+
+test "wide titlebars render every open session before offering All Tabs" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+
+    var fx = main.Effects.init(testing.allocator);
+    defer fx.deinit();
+    fx.executor = .fake;
+
+    var model = main.initialModel();
+    main.update(&model, .choose_terminal, &fx);
+    main.update(&model, .choose_agent, &fx);
+    const resize = main.onFrame(&model, .{ .size = geometry.SizeF.init(2048, 740) }).?;
+    main.update(&model, resize, &fx);
+
+    try testing.expectEqual(@as(usize, 3), model.inlineSessionCount());
+    try testing.expect(!model.hasSessionOverflow());
+    const tree = try buildTree(arena_state.allocator(), &model);
+    try testing.expect(findByLabel(tree.root, "Close zsh 1") != null);
+    try testing.expect(findByLabel(tree.root, "Close zsh 2") != null);
+    try testing.expect(findByLabel(tree.root, "Close Codex 3") != null);
+    try testing.expect(findByLabel(tree.root, "Show all open tabs") == null);
+    try testing.expect(main.onFrame(&model, .{ .size = geometry.SizeF.init(2048, 740) }) == null);
 }
 
 test "closing an inactive tab preserves the active session" {

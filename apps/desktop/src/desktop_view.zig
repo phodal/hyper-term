@@ -934,7 +934,8 @@ pub fn DesktopView(
         fn sessionTabs(ui: *Ui, model: *const Model) Ui.Node {
             var children: [config.max_inline_session_tabs + 1]Ui.Node = undefined;
             var child_count: usize = 0;
-            for (model.inlineSessions()) |*session| {
+            for (0..model.inlineSessionCount()) |inline_index| {
+                const session = model.inlineSessionAt(inline_index) orelse continue;
                 children[child_count] = sessionTab(ui, model, session);
                 child_count += 1;
             }

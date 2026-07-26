@@ -773,6 +773,7 @@ fn acp_permission_becomes_brokered_proposal_and_rejection() {
     assert_eq!(proposal.protocol, StructuredAgentProtocol::Acp);
     assert_eq!(proposal.kind, AgentEffectKind::Shell);
     assert_eq!(proposal.summary, "Run cargo test");
+    assert!(proposal.allow_once_available);
     client
         .resolve_effect(
             &proposal.request_id,

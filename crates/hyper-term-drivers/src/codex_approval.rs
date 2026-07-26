@@ -68,6 +68,7 @@ pub(super) fn normalize_effect(
         summary: bounded(summary, 16 * 1024)?,
         required_capabilities,
         payload_sha256: sha256_value(&params)?,
+        allow_once_available: true,
         thread_id: optional_bounded_string(&params, "threadId")?,
         turn_id: optional_bounded_string(&params, "turnId")?,
         item_id: optional_bounded_string(&params, "itemId")?,

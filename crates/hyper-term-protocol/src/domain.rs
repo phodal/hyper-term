@@ -78,6 +78,11 @@ pub enum OperationAction {
     BrokeredMcpToolCall {
         call: crate::BrokeredMcpToolCall,
     },
+    ProviderPermission {
+        method: String,
+        payload_digest: String,
+        allow_once_available: bool,
+    },
     Opaque {
         kind: String,
         payload_digest: String,

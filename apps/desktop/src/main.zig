@@ -324,9 +324,10 @@ pub const Msg = union(enum) {
         reduce_motion: bool,
     },
     chrome_changed: native_sdk.WindowChrome,
+    surface_width_changed: f32,
 
     /// Platform callbacks dispatch these messages; markup never does.
-    pub const view_unbound = .{ "toggle_session_picker", "dismiss_session_picker", "select_session", "close_session", "close_active_session", "open_agent_search", "terminal_session_closed", "terminal_metadata_received", "terminal_metadata_poll", "desktop_workspace_persisted", "agent_providers_refreshed", "provider_login_command_copied", "agent_diagnostic_copied", "agent_attention_received", "acknowledge_agent_attention", "agent_attention_acknowledged", "agent_attention_poll", "agent_session_started", "agent_session_restarted", "agent_session_closed", "agent_turn_started", "agent_turn_cancelled", "agent_snapshot_received", "agent_stream_line", "agent_stream_closed", "agent_config_updated", "refresh_agent_local_mcp", "launch_agent_local_mcp", "agent_local_mcp_status_received", "agent_local_mcp_launch_requested", "refresh_agent_remote_mcp", "connect_agent_remote_mcp", "agent_remote_mcp_status_received", "agent_remote_mcp_connect_requested", "agent_permission_decided", "agent_poll", "agent_tier2_results_received", "preview_agent_tier2_result", "agent_tier2_preview_received", "request_agent_tier2_review", "agent_tier2_review_requested", "discard_agent_tier2_result", "agent_tier2_result_discarded", "toggle_agent_goal", "toggle_agent_goal_menu", "dismiss_agent_goal_menu", "edit_agent_goal", "apply_agent_goal_action", "agent_goal_updated", "system_appearance", "chrome_changed" };
+    pub const view_unbound = .{ "toggle_session_picker", "dismiss_session_picker", "select_session", "close_session", "close_active_session", "open_agent_search", "terminal_session_closed", "terminal_metadata_received", "terminal_metadata_poll", "desktop_workspace_persisted", "agent_providers_refreshed", "provider_login_command_copied", "agent_diagnostic_copied", "agent_attention_received", "acknowledge_agent_attention", "agent_attention_acknowledged", "agent_attention_poll", "agent_session_started", "agent_session_restarted", "agent_session_closed", "agent_turn_started", "agent_turn_cancelled", "agent_snapshot_received", "agent_stream_line", "agent_stream_closed", "agent_config_updated", "refresh_agent_local_mcp", "launch_agent_local_mcp", "agent_local_mcp_status_received", "agent_local_mcp_launch_requested", "refresh_agent_remote_mcp", "connect_agent_remote_mcp", "agent_remote_mcp_status_received", "agent_remote_mcp_connect_requested", "agent_permission_decided", "agent_poll", "agent_tier2_results_received", "preview_agent_tier2_result", "agent_tier2_preview_received", "request_agent_tier2_review", "agent_tier2_review_requested", "discard_agent_tier2_result", "agent_tier2_result_discarded", "toggle_agent_goal", "toggle_agent_goal_menu", "dismiss_agent_goal_menu", "edit_agent_goal", "apply_agent_goal_action", "agent_goal_updated", "system_appearance", "chrome_changed", "surface_width_changed" };
 };
 
 // Debug watches compiled markup as a fragment instead of installing it as the
@@ -596,6 +597,7 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
             model.chrome_trailing = chrome.insets.right;
             model.titlebar_height = @max(titlebar_natural_height, chrome.insets.top);
         },
+        .surface_width_changed => |width| model.surface_width = width,
     }
 }
 
@@ -1126,6 +1128,11 @@ pub fn onAppearance(appearance: native_sdk.Appearance) ?Msg {
 
 pub fn onChrome(chrome: native_sdk.WindowChrome) ?Msg {
     return .{ .chrome_changed = chrome };
+}
+
+pub fn onFrame(model: *const Model, frame: native_sdk.GpuFrame) ?Msg {
+    if (@abs(model.surface_width - frame.size.width) < 0.5) return null;
+    return .{ .surface_width_changed = frame.size.width };
 }
 
 /// Native adapter for the normative values in the repository root DESIGN.md.
@@ -1916,6 +1923,7 @@ pub fn main(init: std.process.Init) !void {
         .on_key = onKey,
         .on_appearance = onAppearance,
         .on_chrome = onChrome,
+        .on_frame = onFrame,
         .view = rootView,
         .web_panes = desktopPanes,
         // Whole-document `.markup` would replace `rootView` after the first

@@ -47,6 +47,13 @@ pub(crate) fn validate_action_kind(
             | OperationKind::Other(_),
             OperationAction::Opaque { .. },
         ) => true,
+        (
+            OperationKind::FileEdit
+            | OperationKind::AgentTool
+            | OperationKind::ComputerUse
+            | OperationKind::Other(_),
+            OperationAction::ProviderPermission { .. },
+        ) => true,
         _ => false,
     };
     if !valid {
@@ -219,6 +226,15 @@ pub(crate) fn bound_approval_detail(
             arguments_digest: call.arguments_digest.clone(),
             proposal_digest: call.proposal_digest.clone(),
         },
+        OperationAction::ProviderPermission {
+            method,
+            payload_digest,
+            allow_once_available,
+        } => ApprovalActionDetail::ProviderPermission {
+            method: method.clone(),
+            payload_digest: payload_digest.clone(),
+            allow_once_available: *allow_once_available,
+        },
         OperationAction::Opaque {
             kind,
             payload_digest,
@@ -237,13 +253,16 @@ pub(crate) fn bound_approval_detail(
         effective_capabilities: operation.required_capabilities.clone(),
         opaque_effect: matches!(
             &operation.action,
+            OperationAction::ProviderPermission { .. }
+        ) || matches!(
+            &operation.action,
             OperationAction::Opaque { kind, .. }
-                if !matches!(
-                    kind.as_str(),
-                    "hyper_term.workspace.apply"
-                        | "hyper_term.tier2.accept"
-                        | "hyper_term.genui.compile"
-                )
+            if !matches!(
+                kind.as_str(),
+                "hyper_term.workspace.apply"
+                    | "hyper_term.tier2.accept"
+                    | "hyper_term.genui.compile"
+            )
         ),
     };
     let detail_digest = ApprovalDetailDigest::parse(digest_value(&detail)?)

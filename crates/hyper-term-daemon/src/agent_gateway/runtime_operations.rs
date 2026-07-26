@@ -1218,7 +1218,14 @@ impl AgentGatewayRuntime {
             });
         }
         if request.decision == PermissionDecision::AllowOnce {
-            return Err(SessionError::UnsafeApproval);
+            let operation = self
+                .config
+                .daemon
+                .operation(effect.operation_id)
+                .map_err(|_| SessionError::StalePermission)?;
+            if !Self::allowable_bound_provider_permission(&operation, &effect) {
+                return Err(SessionError::UnsafeApproval);
+            }
         }
         let decided = self
             .config
@@ -1270,6 +1277,22 @@ impl AgentGatewayRuntime {
             session_id,
             status: AgentStatus::Running,
         })
+    }
+
+    fn allowable_bound_provider_permission(
+        operation: &OperationRecord,
+        effect: &PendingAgentEffect,
+    ) -> bool {
+        operation.operation_id == effect.operation_id
+            && operation.revision == effect.operation_revision
+            && operation.state == hyper_term_protocol::OperationState::WaitingHuman
+            && matches!(
+                &operation.action,
+                OperationAction::ProviderPermission { method, payload_digest, allow_once_available }
+                    if *allow_once_available
+                        && method == "session/request_permission"
+                        && payload_digest == effect.payload_sha256.as_str()
+            )
     }
 
     pub(super) fn session(&self, session_id: u16) -> Result<Arc<AgentSession>, SessionError> {

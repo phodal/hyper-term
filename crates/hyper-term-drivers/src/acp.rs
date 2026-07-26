@@ -1187,6 +1187,10 @@ fn normalize_permission(
         AgentEffectKind::ComputerUse => vec!["computer_use".into()],
         AgentEffectKind::Opaque => vec!["opaque_effect".into()],
     };
+    let allow_once_available = request
+        .options
+        .iter()
+        .any(|option| option.kind == v1::PermissionOptionKind::AllowOnce);
     let summary = request
         .tool_call
         .fields
@@ -1202,6 +1206,7 @@ fn normalize_permission(
         summary: bounded(summary, 16 * 1024)?,
         required_capabilities,
         payload_sha256: sha256_value(raw_params)?,
+        allow_once_available,
         thread_id: Some(bounded(request.session_id.to_string(), 4096)?),
         turn_id: prompt.map(|pending| pending.turn_id.clone()),
         item_id: Some(bounded(request.tool_call.tool_call_id.to_string(), 4096)?),

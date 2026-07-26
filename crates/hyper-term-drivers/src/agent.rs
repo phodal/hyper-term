@@ -132,6 +132,7 @@ pub struct AgentEffectProposal {
     pub summary: String,
     pub required_capabilities: Vec<String>,
     pub payload_sha256: String,
+    pub allow_once_available: bool,
     pub thread_id: Option<String>,
     pub turn_id: Option<String>,
     pub item_id: Option<String>,

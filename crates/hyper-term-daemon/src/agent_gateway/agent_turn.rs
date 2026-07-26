@@ -287,9 +287,19 @@ pub(super) fn continue_turn(
                     crate::ContractOperationProposal {
                         contract: projection.contract.clone(),
                         kind,
-                        action: OperationAction::Opaque {
-                            kind: proposal.method.clone(),
-                            payload_digest: proposal.payload_sha256.clone(),
+                        action: if proposal.protocol == StructuredAgentProtocol::Acp
+                            && proposal.method == "session/request_permission"
+                        {
+                            OperationAction::ProviderPermission {
+                                method: proposal.method.clone(),
+                                payload_digest: proposal.payload_sha256.clone(),
+                                allow_once_available: proposal.allow_once_available,
+                            }
+                        } else {
+                            OperationAction::Opaque {
+                                kind: proposal.method.clone(),
+                                payload_digest: proposal.payload_sha256.clone(),
+                            }
                         },
                         summary: proposal.summary.clone(),
                         risk,

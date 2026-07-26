@@ -359,6 +359,11 @@ fn agentProjectionGroup(block: AgentBlockWire) AgentProjectionGroup {
 }
 
 fn intentionallyHiddenAgentBlock(block: AgentBlockWire) bool {
+    if (std.mem.eql(u8, block.kind, "task") and
+        std.mem.eql(u8, block.payload.type, "task") and
+        block.schema_version == 4 and block.payload.title != null and
+        block.render_slot != null and std.mem.eql(u8, block.render_slot.?, "session_header") and
+        block.trust_class != null and std.mem.eql(u8, block.trust_class.?, "trusted_chrome")) return true;
     if (std.mem.eql(u8, block.kind, "agent_plan") and
         std.mem.eql(u8, block.payload.type, "agent_plan") and
         block.payload.entries != null and block.payload.entries.?.len == 0) return true;
@@ -1155,6 +1160,16 @@ fn projectApprovalDetail(view: *AgentBlockView, block: AgentBlockWire) void {
             "Remote MCP server: {s}\nEndpoint identity SHA-256: {s}\nTool: {s}\nArguments SHA-256: {s}\nThe remote effect is opaque and will not be retried automatically.",
             .{ server, endpoint_digest, tool, arguments_digest },
         ) catch return;
+    } else if (std.mem.eql(u8, action.type, "provider_permission")) {
+        const method = action.method orelse return;
+        const payload_digest = action.payload_digest orelse return;
+        if (!isContextDigest(payload_digest) or action.allow_once_available != true or
+            !std.mem.eql(u8, method, "session/request_permission")) return;
+        view.provider_permission_bound = true;
+        writer.print(
+            "ACP permission request: {s}\nRequest SHA-256: {s}\nAllow once forwards only this still-pending request; the provider remains inside Rust-enforced containment.",
+            .{ method, payload_digest },
+        ) catch return;
     } else if (std.mem.eql(u8, action.type, "opaque")) {
         const kind = action.kind orelse return;
         const payload_digest = action.payload_digest orelse return;
@@ -1175,7 +1190,7 @@ fn projectApprovalDetail(view: *AgentBlockView, block: AgentBlockWire) void {
         for (detail.effective_capabilities) |capability| writer.print(" {s}", .{capability}) catch return;
     }
     view.approval_detail_len = writer.buffered().len;
-    view.approval_detail_valid = !detail.opaque_effect;
+    view.approval_detail_valid = !detail.opaque_effect or view.provider_permission_bound;
 }
 
 fn stringListContains(values: ?[]const []const u8, expected: []const u8) bool {

@@ -93,6 +93,7 @@ pub const BlockView = struct {
     approval_detail_valid: bool = false,
     allow_once_available: bool = false,
     tier2_isolated: bool = false,
+    provider_permission_bound: bool = false,
     risk: Risk = .unknown,
     state: OperationState = .proposed,
     decision: Decision = .none,
@@ -172,7 +173,11 @@ pub const BlockView = struct {
 
     pub fn canAllowOnce(block: *const BlockView) bool {
         return block.isApprovalPending() and block.allow_once_available and block.approval_detail_valid and
-            (block.isBrokeredMcpReview() or block.isRemoteMcpReview() or block.isWorkspaceReview() or block.isTier2TerminalReview());
+            (block.isAgentProviderReview() or block.isBrokeredMcpReview() or block.isRemoteMcpReview() or block.isWorkspaceReview() or block.isTier2TerminalReview());
+    }
+
+    pub fn isAgentProviderReview(block: *const BlockView) bool {
+        return block.provider_permission_bound;
     }
 
     pub fn isBrokeredMcpReview(block: *const BlockView) bool {
@@ -197,6 +202,7 @@ pub const BlockView = struct {
     }
 
     pub fn approvalBoundaryLabel(block: *const BlockView) []const u8 {
+        if (block.isAgentProviderReview()) return "Bound provider request · digest checked · contained process";
         if (block.isWorkspaceReview()) return "Rust-verified Diff · durable apply";
         if (block.isBrokeredMcpReview()) return "Brokered read-only tool · receipt recorded";
         if (block.isRemoteMcpReview()) return "Reviewed remote boundary · no redirects or retries";

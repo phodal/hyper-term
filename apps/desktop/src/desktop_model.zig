@@ -14,7 +14,8 @@ const agent_remote_mcp = @import("agent_remote_mcp.zig");
 const canvas = native_sdk.canvas;
 
 pub const max_sessions: usize = 8;
-pub const max_inline_session_tabs: usize = 2;
+pub const max_inline_session_tabs: usize = max_sessions;
+pub const default_surface_width: f32 = 1180;
 pub const max_session_tab_title_bytes: usize = 16;
 pub const terminal_url_capacity: usize = 256;
 pub const agent_url_capacity: usize = 256;
@@ -550,6 +551,7 @@ pub const Model = struct {
     chrome_leading: f32 = 0,
     chrome_trailing: f32 = 0,
     titlebar_height: f32 = titlebar_natural_height,
+    surface_width: f32 = default_surface_width,
     agent_split: f32 = agent_split_default,
     session_slots: [max_sessions]Session = .{
         .{ .id = 1 }, .{}, .{}, .{}, .{}, .{}, .{}, .{},
@@ -689,6 +691,7 @@ pub const Model = struct {
         "system_scheme",
         "high_contrast",
         "reduce_motion",
+        "surface_width",
         "session_slots",
         "session_count",
         "active_session_id",
@@ -844,7 +847,9 @@ pub const Model = struct {
         "agentTier2Results",
         "agentTier2Diff",
         "openSessions",
-        "inlineSessions",
+        "inlineSessionLimit",
+        "inlineSessionCount",
+        "inlineSessionAt",
         "hasSessionOverflow",
     };
 
@@ -852,16 +857,37 @@ pub const Model = struct {
         return model.session_slots[0..model.session_count];
     }
 
-    pub fn inlineSessions(model: *const Model) []const Session {
-        if (!model.hasSessionOverflow()) return model.openSessions();
-        for (model.openSessions()) |*session| {
-            if (session.id == model.active_session_id) return session[0..1];
+    pub fn inlineSessionLimit(model: *const Model) usize {
+        const compact_limit: usize = if (model.surface_width < default_surface_width) 1 else 2;
+        const extra_width = @max(@as(f32, 0), model.surface_width - default_surface_width);
+        const extra_tabs: usize = @intFromFloat(@floor(extra_width / 180));
+        return @min(max_inline_session_tabs, compact_limit + extra_tabs);
+    }
+
+    pub fn inlineSessionCount(model: *const Model) usize {
+        return @min(model.session_count, model.inlineSessionLimit());
+    }
+
+    pub fn inlineSessionAt(model: *const Model, inline_index: usize) ?*const Session {
+        if (inline_index >= model.inlineSessionCount()) return null;
+        if (!model.hasSessionOverflow()) return &model.session_slots[inline_index];
+        if (inline_index == 0) {
+            for (model.openSessions()) |*session| {
+                if (session.id == model.active_session_id) return session;
+            }
+            return &model.session_slots[0];
         }
-        return model.session_slots[0..1];
+        var visible_index: usize = 1;
+        for (model.openSessions()) |*session| {
+            if (session.id == model.active_session_id) continue;
+            if (visible_index == inline_index) return session;
+            visible_index += 1;
+        }
+        return null;
     }
 
     pub fn hasSessionOverflow(model: *const Model) bool {
-        return model.session_count > max_inline_session_tabs;
+        return model.session_count > model.inlineSessionLimit();
     }
 
     pub fn sessionLimitReached(model: *const Model) bool {

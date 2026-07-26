@@ -549,6 +549,151 @@
         gateway.shutdown().await.expect("shutdown gateway");
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn acp_allow_once_forwards_only_the_bound_contained_permission_request() {
+        let temporary = tempfile::tempdir().expect("temporary directory");
+        let workspace = temporary.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let daemon = DaemonState::open(temporary.path().join("daemon-state")).expect("daemon");
+        let fake_acp = temporary.path().join("fixture-permission-acp");
+        std::fs::write(
+            &fake_acp,
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *'\"method\":\"initialize\"'*) printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{},\"authMethods\":[]}}' ;;\n    *'\"method\":\"session/new\"'*) printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"permission-session\"}}' ;;\n    *'\"method\":\"session/prompt\"'*) printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":\"permission-1\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"permission-session\",\"toolCall\":{\"toolCallId\":\"tool-1\",\"kind\":\"execute\",\"title\":\"Read one skill file\"},\"options\":[{\"optionId\":\"allow-once\",\"name\":\"Allow\",\"kind\":\"allow_once\"},{\"optionId\":\"reject-once\",\"name\":\"Reject\",\"kind\":\"reject_once\"}]}}' ;;\n    *'\"id\":\"permission-1\"'*'\"optionId\":\"allow-once\"'*) printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"permission-session\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Permission accepted once.\"}}}}' '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}' ;;\n  esac\ndone\n",
+        )
+        .expect("fake ACP");
+        std::fs::set_permissions(&fake_acp, std::fs::Permissions::from_mode(0o700))
+            .expect("fake ACP executable");
+        let token = "0123456789abcdef0123456789abcdef".to_owned();
+        let gateway = spawn_agent_gateway(AgentGatewayConfig {
+            bind: "127.0.0.1:0".parse().expect("bind"),
+            token: token.clone(),
+            workspace,
+            state_directory: temporary.path().join("gateway-state"),
+            daemon: daemon.clone(),
+            provider_home: temporary.path().to_owned(),
+            codex_executable: None,
+            codex_auth_file: None,
+            acp_providers: vec![AcpAgentProviderConfig {
+                provider_id: "fixture-permission-acp".into(),
+                executable: fake_acp,
+                arguments: Vec::new(),
+                environment: BTreeMap::new(),
+                implementation_version: "fixture-1".into(),
+            }],
+            local_mcp_servers: Vec::new(),
+            remote_mcp: None,
+            mcp_executable: None,
+            genui_runtime: None,
+            workbench_assets: None,
+            debug_capsule: None,
+            tier2_runner: None,
+            control_socket: temporary.path().join("hyperd.sock"),
+        })
+        .await
+        .expect("agent gateway");
+        let session_path = format!(
+            "/agent/session?token={token}&session_id=13&provider=fixture-permission-acp"
+        );
+        assert_eq!(
+            request_path(gateway.address(), &session_path, "POST", b"")
+                .await
+                .0,
+            StatusCode::OK.as_u16()
+        );
+        assert_eq!(
+            request_path(
+                gateway.address(),
+                &format!("/agent/session/turn?token={token}&session_id=13"),
+                "POST",
+                &agent_turn_request("Request a bounded permission")
+            )
+            .await
+            .0,
+            StatusCode::ACCEPTED.as_u16()
+        );
+
+        let (operation_id, operation_revision) =
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let (status, body) = request(gateway.address(), &token, 13, "GET").await;
+                    assert_eq!(status, StatusCode::OK.as_u16());
+                    let snapshot: serde_json::Value =
+                        serde_json::from_slice(&body).expect("snapshot");
+                    assert_ne!(snapshot["status"], "failed", "{snapshot:#}");
+                    if snapshot["status"] == "waiting_approval" {
+                        let approval = snapshot["document"]["blocks"]
+                            .as_array()
+                            .expect("blocks")
+                            .iter()
+                            .find(|block| block["kind"] == "approval")
+                            .expect("approval");
+                        break (
+                            approval["payload"]["operation_id"]
+                                .as_str()
+                                .expect("operation id")
+                                .to_owned(),
+                            approval["payload"]["operation_revision"]
+                                .as_u64()
+                                .expect("operation revision"),
+                        );
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("ACP permission did not reach approval");
+        let parsed_operation_id = OperationId::from_uuid(
+            uuid::Uuid::parse_str(&operation_id).expect("operation UUID"),
+        );
+        let operation = daemon.operation(parsed_operation_id).expect("operation");
+        assert!(matches!(
+            operation.action,
+            OperationAction::ProviderPermission {
+                allow_once_available: true,
+                ..
+            }
+        ));
+        let allow = serde_json::json!({
+            "operation_id": operation_id,
+            "expected_revision": operation_revision,
+            "approval_detail_digest": approval_digest(&daemon, parsed_operation_id),
+            "decision": "allow_once"
+        });
+        assert_eq!(
+            request_path(
+                gateway.address(),
+                &format!("/agent/session/permission?token={token}&session_id=13"),
+                "POST",
+                &serde_json::to_vec(&allow).expect("allow decision"),
+            )
+            .await
+            .0,
+            StatusCode::ACCEPTED.as_u16()
+        );
+        let snapshot = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let (status, body) = request(gateway.address(), &token, 13, "GET").await;
+                assert_eq!(status, StatusCode::OK.as_u16());
+                let snapshot: serde_json::Value = serde_json::from_slice(&body).expect("snapshot");
+                if snapshot["status"] == "completed" {
+                    break snapshot;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("allowed ACP turn did not complete");
+        assert!(
+            snapshot["document"]["blocks"]
+                .as_array()
+                .expect("blocks")
+                .iter()
+                .any(|block| block["payload"]["text"] == "Permission accepted once.")
+        );
+        gateway.shutdown().await.expect("shutdown gateway");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn proposal_only_agent_can_reject_an_effect_and_finish_the_turn() {
         let temporary = tempfile::tempdir().expect("temporary directory");
