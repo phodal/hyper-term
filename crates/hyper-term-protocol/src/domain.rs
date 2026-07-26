@@ -5,11 +5,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AcceptedGenUiArtifact, ActionDigest, AgentExecutionContextReceiptSet, AgentPlanEntry,
-    AgentToolCall, BlockId, BoundApprovalDetail, CompiledSandboxProfile, ContextReceipt,
-    EVENT_SCHEMA_VERSION, EventId, LocalMcpServerRuntimeReceipt, LocalMcpToolCall,
-    LocalMcpToolCallReceipt, OperationId, RemoteMcpServerConnect, RemoteMcpServerRuntimeReceipt,
-    RemoteMcpToolCall, RemoteMcpToolCallReceipt, RunId, SandboxLeaseId, SandboxProfileDigest,
-    SandboxReceipt, SandboxViolation, TaskId, TerminalId,
+    AgentToolCall, AttentionKey, BlockId, BoundApprovalDetail, CompiledSandboxProfile,
+    ContextReceipt, EVENT_SCHEMA_VERSION, EventId, HumanShellCommandReceipt,
+    LocalMcpServerRuntimeReceipt, LocalMcpToolCall, LocalMcpToolCallReceipt,
+    ModelDisclosureReceipt, OperationId, RemoteMcpServerConnect, RemoteMcpServerRuntimeReceipt,
+    RemoteMcpToolCall, RemoteMcpToolCallReceipt, ResourceKey, ResourceLease, ResourceLeaseId,
+    RunId, SandboxLeaseId, SandboxProfileDigest, SandboxReceipt, SandboxViolation, TaskContract,
+    TaskContractBinding, TaskControlCommand, TaskControlResult, TaskControlState, TaskId,
+    TerminalId,
 };
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -195,6 +198,38 @@ pub enum DomainEvent {
     TaskCreated {
         title: String,
     },
+    TaskContractRecorded {
+        contract: TaskContract,
+    },
+    ModelDisclosureRecorded {
+        receipt: ModelDisclosureReceipt,
+    },
+    HumanShellCommandRecorded {
+        receipt: HumanShellCommandReceipt,
+    },
+    AttentionAcknowledged {
+        key: AttentionKey,
+        acknowledged_at_ms: u64,
+    },
+    TaskControlApplied {
+        command: TaskControlCommand,
+        result: TaskControlResult,
+    },
+    TaskDependencyDeclared {
+        dependency_task_id: TaskId,
+    },
+    ResourceLeaseAcquired {
+        lease: ResourceLease,
+    },
+    ResourceLeaseReleased {
+        lease_id: ResourceLeaseId,
+        reason: String,
+    },
+    ResourceLeaseConflict {
+        resource: ResourceKey,
+        holder_task_id: TaskId,
+        claimant_task_id: TaskId,
+    },
     MessageAppended {
         block_id: BlockId,
         role: MessageRole,
@@ -203,6 +238,8 @@ pub enum DomainEvent {
     },
     OperationProposed {
         revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_contract: Option<TaskContractBinding>,
         kind: OperationKind,
         action: OperationAction,
         summary: String,
@@ -267,6 +304,8 @@ pub enum DomainEvent {
         terminal_id: TerminalId,
         command: TerminalCommand,
         size: TerminalSize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        process: Option<crate::TaskProcessIdentity>,
     },
     TerminalOutputObserved {
         terminal_id: TerminalId,
@@ -281,6 +320,10 @@ pub enum DomainEvent {
     TerminalExited {
         terminal_id: TerminalId,
         exit_code: Option<u32>,
+    },
+    TaskProcessReconciled {
+        terminal_id: TerminalId,
+        outcome: TaskControlState,
     },
     ReviewReady {
         summary: String,

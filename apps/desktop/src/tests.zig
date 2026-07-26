@@ -351,7 +351,7 @@ test "attention feed keeps background Agent tabs observable" {
         .key = main.agent_attention_effect_key,
         .status = 200,
         .body =
-        \\{"sessions":[{"session_id":2,"provider":"codex-acp","status":"completed","document_revision":7},{"session_id":3,"provider":"claude-acp","status":"waiting_approval","document_revision":11}]}
+        \\{"sessions":[{"session_id":2,"provider":"codex-acp","status":"completed","document_revision":7},{"session_id":3,"provider":"claude-acp","status":"waiting_approval","document_revision":11}],"inbox":{"schema_version":1,"source_sequence":0,"digest":"0000000000000000000000000000000000000000000000000000000000000000","items":[]}}
         ,
     } }, &fx);
 
@@ -374,6 +374,42 @@ test "attention feed keeps background Agent tabs observable" {
         "Codex ACP tab 2, review ready",
         model.session_slots[1].tabGroupLabel(arena_state.allocator()),
     );
+}
+
+test "journal Attention Inbox is visible and acknowledgement stays brokered" {
+    const agent_url = "http://127.0.0.1:55321/?token=abcdef0123456789abcdef0123456789";
+    var model = main.initialModelWithServices("", agent_url);
+    var fx = main.Effects.init(testing.allocator);
+    defer fx.deinit();
+    fx.executor = .fake;
+
+    main.update(&model, .{ .agent_attention_received = .{
+        .key = main.agent_attention_effect_key,
+        .status = 200,
+        .body =
+        \\{"sessions":[],"inbox":{"schema_version":1,"source_sequence":7,"digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","items":[{"key":{"task_id":"11111111-1111-4111-8111-111111111111","operation_id":null,"operation_revision":3,"reason":"conflict","resource":"worktree:/workspace"},"severity":"urgent","action":"resolve_conflict","risk":"workspace_write","created_sequence":7,"redacted_title":"Worktree conflict","redacted_summary":"Another task owns this worktree","acknowledged_at_ms":null}]}}
+        ,
+    } }, &fx);
+
+    try testing.expect(model.hasAgentInboxAttention());
+    try testing.expectEqualStrings("Worktree conflict", model.agentInboxAttentionTitle());
+    try testing.expectEqualStrings("conflict", model.agentInboxAttentionKind());
+    const attention = main.agentAttention(&model).?;
+    try testing.expectEqual(main.AgentAttention.Kind.conflict, attention.kind);
+    try testing.expect(attention.provider == null);
+
+    main.update(&model, .acknowledge_agent_attention, &fx);
+    try testing.expect(model.agentInboxAttentionAckDisabled());
+    const request = fx.pendingFetchAt(fx.pendingFetchCount() - 1).?;
+    try testing.expectEqual(main.agent_attention_ack_effect_key, request.key);
+    try testing.expectEqual(std.http.Method.POST, request.method);
+    try testing.expect(std.mem.indexOf(u8, request.body, "worktree:/workspace") != null);
+
+    main.update(&model, .{ .agent_attention_acknowledged = .{
+        .key = main.agent_attention_ack_effect_key,
+        .status = 204,
+    } }, &fx);
+    try testing.expect(!model.hasAgentInboxAttention());
 }
 
 test "Native typography uses the registered broad-coverage face when available" {
@@ -711,7 +747,7 @@ test "Agent tabs start the brokered Codex runtime and render readiness" {
     try testing.expect(model.agentComposerAutofocus());
     try testing.expectEqualStrings("Agent ready", model.agentStatus());
     try testing.expect(!model.hasAgentStatusNotice());
-    try testing.expectEqual(@as(usize, 4), fx.pendingFetchCount());
+    try testing.expectEqual(@as(usize, 5), fx.pendingFetchCount());
     try testing.expectEqual(std.http.Method.GET, fx.pendingFetchAt(1).?.method);
     try testing.expectEqualStrings(
         "http://127.0.0.1:55321/agent/session?token=abcdef0123456789abcdef0123456789&session_id=2",
@@ -726,14 +762,74 @@ test "Agent tabs start the brokered Codex runtime and render readiness" {
     );
     try testing.expectEqual(std.http.Method.GET, fx.pendingFetchAt(3).?.method);
     try testing.expectEqualStrings(
-        "http://127.0.0.1:55321/agent/session/remote-mcp?token=abcdef0123456789abcdef0123456789&session_id=2",
+        "http://127.0.0.1:55321/agent/session/mcp?token=abcdef0123456789abcdef0123456789&session_id=2",
         fx.pendingFetchAt(3).?.url,
+    );
+    try testing.expectEqual(std.http.Method.GET, fx.pendingFetchAt(4).?.method);
+    try testing.expectEqualStrings(
+        "http://127.0.0.1:55321/agent/session/remote-mcp?token=abcdef0123456789abcdef0123456789&session_id=2",
+        fx.pendingFetchAt(4).?.url,
     );
 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const tree = try buildTree(arena_state.allocator(), &model);
     try testing.expect(findByLabel(tree.root, "Agent prompt").?.autofocus);
+}
+
+test "Native Agent manages Local MCP through Rust approval" {
+    const terminal_url = "http://127.0.0.1:47437/?token=0123456789abcdef0123456789abcdef";
+    const agent_url = "http://127.0.0.1:55321/?token=abcdef0123456789abcdef0123456789";
+    var model = main.initialModelWithServices(terminal_url, agent_url);
+    var fx = main.Effects.init(testing.allocator);
+    defer fx.deinit();
+    fx.executor = .fake;
+
+    main.update(&model, .choose_agent, &fx);
+    main.update(&model, .{ .agent_session_started = .{
+        .key = main.agent_start_effect_key_base + 2,
+        .status = 200,
+        .body = "{\"session_id\":2,\"provider\":\"codex\",\"protocol\":\"codex-app-server-v2\",\"status\":\"ready\"}",
+    } }, &fx);
+    main.update(&model, .{ .agent_local_mcp_status_received = .{
+        .key = main.agent_local_mcp_status_effect_key_base + 2,
+        .status = 200,
+        .body = "{\"registered\":[{\"server_id\":\"files\",\"runtime_identity_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"lifecycle\":\"one_task\",\"credential_scope\":\"server_lifetime\"}],\"active\":[]}",
+    } }, &fx);
+    try testing.expect(model.hasAgentLocalMcp());
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var tree = try buildTree(arena_state.allocator(), &model);
+    const manage = findByLabel(tree.root, "Manage Local MCP servers").?;
+    main.update(&model, tree.msgForPointer(manage.id, .up).?, &fx);
+
+    _ = arena_state.reset(.retain_capacity);
+    tree = try buildTree(arena_state.allocator(), &model);
+    try testing.expect(findByLabel(tree.root, "Local MCP servers") != null);
+    try testing.expect(containsText(tree.root, "Credentials · server lifetime"));
+    const launch = findByLabel(tree.root, "Launch Local MCP server files").?;
+    main.update(&model, tree.msgForPointer(launch.id, .up).?, &fx);
+    const request = fx.pendingFetchAt(fx.pendingFetchCount() - 1).?;
+    try testing.expectEqual(main.agent_local_mcp_launch_effect_key_base + 2, request.key);
+    try testing.expectEqual(std.http.Method.POST, request.method);
+    try testing.expectEqualStrings("{\"server_id\":\"files\"}", request.body);
+    try testing.expect(model.agent_local_mcp.servers[0].launching);
+
+    main.update(&model, .{ .agent_local_mcp_launch_requested = .{
+        .key = main.agent_local_mcp_launch_effect_key_base + 2,
+        .status = 202,
+        .body = "{\"state\":\"waiting_human\",\"operation_id\":\"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\",\"operation_revision\":2}",
+    } }, &fx);
+    try testing.expect(model.agent_local_mcp.ownsPendingOperation("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"));
+
+    main.update(&model, .{ .agent_local_mcp_status_received = .{
+        .key = main.agent_local_mcp_status_effect_key_base + 2,
+        .status = 200,
+        .body = "{\"registered\":[{\"server_id\":\"files\",\"runtime_identity_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"lifecycle\":\"one_task\",\"credential_scope\":\"server_lifetime\"}],\"active\":[{\"schema_version\":1,\"launch\":{\"schema_version\":1,\"server_id\":\"files\",\"runtime_identity_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"lifecycle\":\"one_task\",\"credential_scope\":\"server_lifetime\"},\"server_name\":\"files-mcp\",\"server_version\":\"1.0.0\",\"runtime_identity_digest\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tools\":[{\"name\":\"read_file\"}]}]}",
+    } }, &fx);
+    try testing.expectEqual(@as(usize, 1), model.agent_local_mcp.activeCount());
+    try testing.expectEqualStrings("files-mcp 1.0.0", model.agent_local_mcp.servers[0].runtimeLabel());
 }
 
 test "Native Agent manages Remote MCP through Rust approval" {
@@ -1222,7 +1318,10 @@ test "Agent composer posts a bounded prompt to the active Codex turn" {
         "http://127.0.0.1:55321/agent/session/turn?token=abcdef0123456789abcdef0123456789&session_id=2",
         request.url,
     );
-    try testing.expectEqualStrings("Explain the PTY boundary", request.body);
+    var request_json = try std.json.parseFromSlice(std.json.Value, testing.allocator, request.body, .{});
+    defer request_json.deinit();
+    try testing.expectEqualStrings("Explain the PTY boundary", request_json.value.object.get("prompt").?.string);
+    try testing.expectEqualStrings("delegate", request_json.value.object.get("contract").?.object.get("intent").?.string);
     try testing.expectEqualStrings("", model.agentComposerText());
     try testing.expectEqual(main.AgentTurnStatus.running, model.agent_turn_status);
     try testing.expect(model.agentComposerAutofocus());
@@ -1435,7 +1534,9 @@ test "retrying an exited Agent restarts the provider without forgetting the prom
     try testing.expectEqual(main.AgentTurnStatus.running, model.agent_turn_status);
     try testing.expectEqualStrings("", model.agentComposerText());
     const retry_turn_index = pendingFetchLastIndexByKey(&fx, main.agent_turn_effect_key_base + 2).?;
-    try testing.expectEqualStrings("Retry this exact prompt", fx.pendingFetchAt(retry_turn_index).?.body);
+    var retry_json = try std.json.parseFromSlice(std.json.Value, testing.allocator, fx.pendingFetchAt(retry_turn_index).?.body, .{});
+    defer retry_json.deinit();
+    try testing.expectEqualStrings("Retry this exact prompt", retry_json.value.object.get("prompt").?.string);
 }
 
 test "ACP composer renders provider capabilities and routes configuration through Rust" {

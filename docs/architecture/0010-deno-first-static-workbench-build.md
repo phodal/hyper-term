@@ -5,6 +5,8 @@
 - Refines: [ADR 0003](0003-brokered-deno-sidecar.md),
   [ADR 0005](0005-incremental-react-compilation.md)
 
+<!-- adr-fact: deno_version=2.9.3 -->
+
 ## Context
 
 The disposable desktop spike predates the Deno architecture and currently uses

@@ -6,6 +6,10 @@
   [ADR 0010](0010-deno-first-static-workbench-build.md),
   [ADR 0011](0011-versioned-block-render-document.md)
 
+> Historical gate note (2026-07-25): this superseded spike does not define the
+> current release matrix. The accepted product qualifies a macOS Native SDK
+> shell; signed Windows and Linux artifacts remain future platform projects.
+
 ## Context
 
 Vercel's Native SDK offers a native-first desktop architecture that is relevant
@@ -187,10 +191,11 @@ IME, accessibility, and link hit testing before its latency result is comparable
 - Native SDK packaging, signing, updates, Deno sidecar staging, and multi-platform
   installers are evaluated independently from renderer frame time.
 
-## Replacement gates
+## Historical replacement gates
 
-Native SDK may replace the Tauri reference adapter only after one reviewed ADR
-shows all of the following with reproducible fixtures:
+These gates governed the superseded comparison. ADR 0013 accepted the macOS
+replacement; a future Windows or Linux product must qualify that platform with
+the same classes of reproducible fixture rather than inheriting macOS evidence:
 
 - Rust `hyperd` supervision, reconnect, protocol migration, authentication, and
   shell-crash survival with no lost PTY or approval;
@@ -205,9 +210,9 @@ shows all of the following with reproducible fixtures:
   update compatibility equal to ADR 0003;
 - reproducible acquisition and verification of the Native SDK CLI and Zig
   toolchain without a floating npm or GitHub default-branch dependency;
-- signed and updateable macOS, Windows, and Linux artifacts with documented
-  rollback and supported WebView prerequisites;
-- measured benefit over the Tauri baseline on all target platforms.
+- signed and updateable artifacts for each platform actually declared
+  supported, with documented rollback and WebView prerequisites;
+- measured benefit over the accepted adapter on each newly qualified platform.
 
 The benchmark matrix includes:
 

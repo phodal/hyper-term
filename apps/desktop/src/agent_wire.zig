@@ -15,6 +15,33 @@ pub const AttentionSession = struct {
 
 pub const AttentionResponse = struct {
     sessions: []const AttentionSession,
+    inbox: AttentionInbox,
+};
+
+pub const AttentionKey = struct {
+    task_id: []const u8,
+    operation_id: ?[]const u8 = null,
+    operation_revision: u64,
+    reason: []const u8,
+    resource: ?[]const u8 = null,
+};
+
+pub const AttentionItem = struct {
+    key: AttentionKey,
+    severity: []const u8,
+    action: []const u8,
+    risk: []const u8,
+    created_sequence: u64,
+    redacted_title: []const u8,
+    redacted_summary: []const u8,
+    acknowledged_at_ms: ?u64 = null,
+};
+
+pub const AttentionInbox = struct {
+    schema_version: u16,
+    source_sequence: u64,
+    digest: []const u8,
+    items: []const AttentionItem,
 };
 
 pub const ExecutionContextReceipt = struct {
@@ -219,12 +246,17 @@ pub const BoundApprovalDetail = struct {
 };
 
 pub const Block = struct {
+    schema_version: u16 = 0,
     block_id: ?[]const u8 = null,
     block_revision: u64 = 0,
     kind: []const u8,
+    render_slot: ?[]const u8 = null,
     trust_class: ?[]const u8 = null,
+    lifecycle: ?[]const u8 = null,
+    attention: ?[]const u8 = null,
     payload: struct {
         type: []const u8,
+        title: ?[]const u8 = null,
         role: ?[]const u8 = null,
         text: ?[]const u8 = null,
         operation_id: ?[]const u8 = null,
@@ -232,12 +264,43 @@ pub const Block = struct {
         approval: ?BoundApprovalDetail = null,
         kind: ?std.json.Value = null,
         summary: ?[]const u8 = null,
+        executor: ?[]const u8 = null,
+        succeeded: ?bool = null,
+        outcome: ?[]const u8 = null,
+        result_digest: ?[]const u8 = null,
         risk: ?[]const u8 = null,
         state: ?[]const u8 = null,
         required_capabilities: ?[]const []const u8 = null,
         prompt: ?[]const u8 = null,
         options: ?[]const []const u8 = null,
         decision: ?[]const u8 = null,
+        terminal_id: ?[]const u8 = null,
+        command: ?[]const u8 = null,
+        byte_count: ?u64 = null,
+        exit_code: ?u32 = null,
+        code: ?[]const u8 = null,
+        message: ?[]const u8 = null,
+        contract: ?struct {
+            schema_version: u16,
+            contract_id: []const u8,
+            task_id: []const u8,
+            revision: u64,
+            digest: []const u8,
+            draft: struct {
+                intent: []const u8,
+                goal: []const u8,
+            },
+        } = null,
+        receipt: ?struct {
+            command_id: []const u8,
+            task_id: []const u8,
+            command_digest: []const u8,
+            command: []const u8,
+            cwd: []const u8,
+            exit_code: ?i32 = null,
+            started_at_ms: u64,
+            finished_at_ms: u64,
+        } = null,
         artifact: ?struct {
             artifact_id: []const u8,
             source_revision: u64,
@@ -354,6 +417,41 @@ pub const RemoteMcpStatus = struct {
 };
 
 pub const RemoteMcpOperationResponse = struct {
+    state: []const u8,
+    operation_id: []const u8,
+    operation_revision: u64,
+};
+
+pub const LocalMcpRegisteredServer = struct {
+    server_id: []const u8,
+    runtime_identity_digest: []const u8,
+    lifecycle: []const u8,
+    credential_scope: []const u8,
+};
+
+pub const LocalMcpRuntime = struct {
+    schema_version: u16,
+    launch: struct {
+        schema_version: u16,
+        server_id: []const u8,
+        lifecycle: []const u8,
+        credential_scope: []const u8,
+        runtime_identity_digest: []const u8,
+    },
+    server_name: []const u8,
+    server_version: []const u8,
+    runtime_identity_digest: []const u8,
+    tools: []const struct {
+        name: []const u8,
+    } = &.{},
+};
+
+pub const LocalMcpStatus = struct {
+    registered: []const LocalMcpRegisteredServer,
+    active: []const LocalMcpRuntime,
+};
+
+pub const LocalMcpOperationResponse = struct {
     state: []const u8,
     operation_id: []const u8,
     operation_revision: u64,

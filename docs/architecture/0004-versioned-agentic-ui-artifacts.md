@@ -5,6 +5,12 @@
 - Depends on: [ADR 0002](0002-runtime-authority-boundaries.md),
   [ADR 0003](0003-brokered-deno-sidecar.md)
 
+> Reconciliation (2026-07-25): the trusted declarative `@hyper/ui` registry is
+> not implemented. The current product default is digest-bound generated TSX
+> compiled by the broker and rendered in the bridge-free isolated preview.
+> Declarative UI IR remains a deferred, safer future profile rather than a
+> capability the product claims today.
+
 ## Context
 
 An AI-era terminal should be able to generate the interface best suited to the
@@ -19,12 +25,16 @@ user saw. A transient React component is not a sufficient history record.
 
 ## Decision
 
-Agentic UI is a content-addressed, versioned artifact with two authoring levels:
+Agentic UI is a content-addressed, versioned artifact. The shipped authoring
+profile is generated TSX: Rust binds the complete virtual source tree and
+compiler inputs into the accepted artifact, and the result executes only in an
+isolated preview realm. This is the current default, not an escape hatch from a
+declarative path that does not exist.
 
-1. A declarative UI IR is the default. It maps typed data and actions onto a
-   trusted, versioned `@hyper/ui` component registry.
-2. Generated TSX is an advanced escape hatch for interactions the IR cannot
-   express. It is compiled and executed only in an isolated preview realm.
+A declarative UI IR mapped onto a trusted, versioned `@hyper/ui` component
+registry remains a deferred safer profile. It must define its schema, registry
+versioning, accessibility contract, and migration gates before the product may
+advertise or select it.
 
 Source and event revisions are canonical. A JavaScript bundle is a derived,
 discardable cache.
@@ -84,8 +94,8 @@ of these invalidates an earlier approval.
 
 ## Component and package policy
 
-- The declarative registry exposes accessible, bounded components and typed
-  action slots, not arbitrary React component imports.
+- A future declarative registry must expose accessible, bounded components and
+  typed action slots, not arbitrary React component imports.
 - Generated TSX may import only explicitly externalized React and registry
   modules plus packages admitted by the artifact profile.
 - Host components never pass native handles, secrets, or executable callbacks
@@ -114,7 +124,7 @@ new registry component or an explicit elevated artifact profile.
 
 ## Implementation evidence (2026-07-19)
 
-Protocol version 5 and Block schema version 2 carry an `ArtifactAccepted` event
+Block schema version 3 introduced the `ArtifactAccepted` event
 and an `isolated_artifact` Block containing accepted metadata only. The daemon
 accepts a `GenUiArtifactCandidate` only for the exact revision of a dispatching
 `hyper_term.genui.compile` operation. It revalidates bounded fields and digests,

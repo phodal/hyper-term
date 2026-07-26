@@ -337,19 +337,19 @@ and no-raw-execution acceptance evidence before the adapter is registered.
 
 ## Validation gates
 
-- Restore Tiptap and CodeMirror documents, selections, attachments, and undo
-  boundaries after a WebView restart by either persisting versioned history
-  state or deterministically rebuilding it from accepted transactions.
+- Restore shipped CodeMirror documents, selections, and accepted transaction
+  state after a WebView restart by replaying the Rust-owned editor state.
 - Prove replay produces canonical document digests independent of transaction
   chunking.
-- Test large files and diffs for typing latency, viewport memory, diff timeout,
-  and lazy Monaco load cost.
-- Compare Tiptap with a smaller ProseMirror integration and CodeMirror with
-  lazy Monaco on startup, resident memory, IME/accessibility, transaction
-  serialization, diff quality, and Time Travel reconstruction before acceptance.
+- Test large files and diffs for typing latency, viewport memory, and diff
+  timeout in the shipped CodeMirror adapter.
+- Tiptap/ProseMirror or Monaco must pass startup, resident-memory,
+  IME/accessibility, transaction, and Time Travel comparison gates before that
+  optional adapter is added; those comparisons are not current release gates.
 - Verify stale-base hunk approval is rejected and no editor API can write files
   without a Rust operation.
 - Test screen reader, keyboard-only use, IME, CJK, emoji, focus transfer, and
   sandbox-to-host navigation.
-- Verify voice denial, cancellation, interruption, redaction, transcript edit,
-  and “no execution from raw transcript” behavior.
+- Voice is not shipped. A future adapter must define and pass denial,
+  cancellation, interruption, redaction, transcript-edit, and “no execution
+  from raw transcript” gates before registration.

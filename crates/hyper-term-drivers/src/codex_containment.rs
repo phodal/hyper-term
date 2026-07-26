@@ -114,6 +114,8 @@ pub(crate) fn agent_task_sandbox_profile(
         access: SandboxPathAccess::Write,
     }));
     Ok(SandboxProfile {
+        profile_id: hyper_term_protocol::SandboxProfileId::AgentNetworkedBuild,
+        profile_revision: hyper_term_protocol::SANDBOX_PROFILE_REVISION,
         enforcement: SandboxEnforcement::Native,
         filesystem: SandboxFileSystemPolicy { rules },
         network: SandboxNetworkPolicy::ProxyOnly {
@@ -135,6 +137,7 @@ pub(crate) fn agent_task_sandbox_profile(
         },
         resources: SandboxResourceLimits::default(),
         lifetime: SandboxLifetime::OneTask,
+        additional_permissions: Default::default(),
     })
 }
 

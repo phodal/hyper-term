@@ -1,15 +1,16 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AcceptedGenUiArtifact, BLOCK_SCHEMA_VERSION, BlockId, MessageRole, OperationId, OperationKind,
-    OperationOutcome, OperationState, PermissionDecision, RiskClass, TaskId, TerminalId,
-    TerminalSize,
+    AcceptedGenUiArtifact, BLOCK_SCHEMA_VERSION, BlockId, HumanShellCommandReceipt, MessageRole,
+    OperationId, OperationKind, OperationOutcome, OperationState, PermissionDecision, RiskClass,
+    TaskContract, TaskId, TerminalId, TerminalSize,
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BlockKind {
     Task,
+    TaskContract,
     Message,
     Operation,
     Approval,
@@ -179,6 +180,9 @@ pub enum BlockPayload {
     Task {
         title: String,
     },
+    TaskContract {
+        contract: TaskContract,
+    },
     Message {
         role: MessageRole,
         text: String,
@@ -224,6 +228,9 @@ pub enum BlockPayload {
         stream_sequence: u64,
         byte_count: u64,
         exit_code: Option<u32>,
+    },
+    HumanShellCommand {
+        receipt: HumanShellCommandReceipt,
     },
     Review {
         summary: String,

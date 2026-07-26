@@ -443,7 +443,7 @@
                 gateway.address(),
                 &turn_path,
                 "POST",
-                b"Run the bounded terminal"
+                &agent_turn_request("Run the bounded terminal")
             )
             .await
             .0,
@@ -599,7 +599,7 @@
                 gateway.address(),
                 &format!("/agent/session/turn?token={token}&session_id=4"),
                 "POST",
-                b"Try a command",
+                &agent_turn_request("Try a command"),
             )
             .await
             .0,

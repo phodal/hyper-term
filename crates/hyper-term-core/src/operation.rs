@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use hyper_term_protocol::{
     DomainEvent, EventEnvelope, OperationAction, OperationId, OperationKind, OperationState,
-    PermissionDecision, RiskClass,
+    PermissionDecision, RiskClass, TaskContractBinding,
 };
 use thiserror::Error;
 
@@ -11,6 +11,7 @@ pub struct OperationRecord {
     pub task_id: hyper_term_protocol::TaskId,
     pub operation_id: OperationId,
     pub revision: u64,
+    pub task_contract: Option<TaskContractBinding>,
     pub kind: OperationKind,
     pub action: OperationAction,
     pub summary: String,
@@ -30,6 +31,7 @@ impl OperationReducer {
         match &event.payload {
             DomainEvent::OperationProposed {
                 revision,
+                task_contract,
                 kind,
                 action,
                 summary,
@@ -51,6 +53,7 @@ impl OperationReducer {
                         task_id: event.task_id,
                         operation_id,
                         revision: *revision,
+                        task_contract: task_contract.clone(),
                         kind: kind.clone(),
                         action: action.clone(),
                         summary: summary.clone(),
@@ -241,6 +244,7 @@ mod tests {
                 operation_id,
                 DomainEvent::OperationProposed {
                     revision: 1,
+                    task_contract: None,
                     kind: OperationKind::Shell,
                     action: OperationAction::Shell {
                         command: TerminalCommand {
@@ -285,6 +289,7 @@ mod tests {
                 operation_id,
                 DomainEvent::OperationProposed {
                     revision: 1,
+                    task_contract: None,
                     kind: OperationKind::Shell,
                     action: OperationAction::Shell {
                         command: TerminalCommand {
@@ -325,6 +330,7 @@ mod tests {
         for event in [
             DomainEvent::OperationProposed {
                 revision: 1,
+                task_contract: None,
                 kind: OperationKind::Shell,
                 action: OperationAction::Shell {
                     command: TerminalCommand {

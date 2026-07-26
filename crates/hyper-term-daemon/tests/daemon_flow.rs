@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 
 #[cfg(target_os = "macos")]
 use hyper_term_core::{TerminalEvent, TerminalReplay};
-use hyper_term_daemon::{BrokeredMcpRuntimeConfig, DaemonError, DaemonState, spawn_unix_server};
+use hyper_term_daemon::{
+    BrokeredMcpRuntimeConfig, DaemonError, DaemonState, DesktopControlCredential, spawn_unix_server,
+};
 use hyper_term_protocol::{
     ApprovalActionDetail, BlockPayload, ClientId, ContextDigest, ControlRequest,
     ControlRequestEnvelope, ControlResponse, DomainEvent, GenUiArtifactCandidate,
@@ -29,6 +31,10 @@ use hyper_term_protocol::{ApprovalDetailDigest, EventEnvelope, TerminalDataFrame
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
+
+#[cfg(target_os = "macos")]
+#[path = "support/sandbox_receipt.rs"]
+mod sandbox_receipt;
 
 fn json_sha256(value: &impl Serialize) -> String {
     Sha256::digest(serde_json::to_vec(value).unwrap())
@@ -808,6 +814,11 @@ fn terminal_dispatch_requires_permission_and_survives_client_subscription_drop()
     assert!(events.contains("sandbox_receipt_recorded"));
     assert!(events.contains("mac_os_seatbelt"));
     assert!(events.contains("\"enforced\":true"));
+    sandbox_receipt::assert_terminal_receipt(
+        &events,
+        proposed.operation_id,
+        authorized.revision + 1,
+    );
     assert!(
         state
             .block_snapshot(task_id)
@@ -1646,9 +1657,10 @@ fn unix_client_can_reconnect_and_replay_terminal_output() {
     let workspace = directory.path().join("workspace");
     std::fs::create_dir(&workspace).unwrap();
     let state = DaemonState::open(directory.path().join("state")).unwrap();
-    let _server = spawn_unix_server(&socket, state.clone()).expect("spawn server");
+    let server = spawn_unix_server(&socket, state.clone()).expect("spawn server");
+    let credential = server.desktop_credential().unwrap();
 
-    let mut client = Client::connect(&socket);
+    let mut client = Client::connect(&socket, credential);
     let task_id = match client.request(ControlRequest::CreateTask {
         title: "reconnect".into(),
     }) {
@@ -1696,7 +1708,7 @@ fn unix_client_can_reconnect_and_replay_terminal_output() {
     drop(client);
 
     thread::sleep(Duration::from_millis(150));
-    let mut client = Client::connect(&socket);
+    let mut client = Client::connect(&socket, credential);
     match client.request(ControlRequest::SubscribeTerminal {
         terminal_id,
         after_sequence: 0,
@@ -1743,9 +1755,9 @@ fn unix_client_opens_the_authority_selected_user_shell() {
     let working_directory = directory.path().join("project");
     std::fs::create_dir(&working_directory).expect("create shell cwd");
     let state = DaemonState::open(directory.path().join("state")).unwrap();
-    let _server = spawn_unix_server(&socket, state).expect("spawn server");
+    let server = spawn_unix_server(&socket, state).expect("spawn server");
 
-    let mut client = Client::connect(&socket);
+    let mut client = Client::connect(&socket, server.desktop_credential().unwrap());
     let terminal_id = match client.request(ControlRequest::OpenUserShell {
         cwd: Some(working_directory.clone()),
         size: TerminalSize::default(),
@@ -1909,7 +1921,7 @@ struct Client {
 }
 
 impl Client {
-    fn connect(socket: &Path) -> Self {
+    fn connect(socket: &Path, credential: &DesktopControlCredential) -> Self {
         let deadline = Instant::now() + Duration::from_secs(3);
         let stream = loop {
             match UnixStream::connect(socket) {
@@ -1926,6 +1938,10 @@ impl Client {
         let response = client.request(ControlRequest::Hello {
             client_id,
             protocol_version: hyper_term_protocol::PROTOCOL_VERSION,
+            credential: Some(
+                hyper_term_protocol::DesktopControlToken::parse(credential.expose_secret())
+                    .unwrap(),
+            ),
         });
         assert!(matches!(response, ControlResponse::Welcome { .. }));
         client

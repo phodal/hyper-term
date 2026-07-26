@@ -110,6 +110,25 @@ function BlockCard({
           </span>
         </header>
         {payload.type === "message" && <p>{String(payload.text)}</p>}
+        {payload.type === "task_contract" && (
+          <div className="receipt-panel">
+            <span className="receipt-icon">◇</span>
+            <div>
+              <strong>
+                {String(
+                  (payload.contract as Record<string, unknown>)?.draft &&
+                    ((payload.contract as Record<string, unknown>)
+                      .draft as Record<string, unknown>)?.goal,
+                )}
+              </strong>
+              <p>
+                Task Contract · revision {String(
+                  (payload.contract as Record<string, unknown>)?.revision,
+                )}
+              </p>
+            </div>
+          </div>
+        )}
         {payload.type === "operation" && (
           <>
             <strong>{String(payload.summary)}</strong>
@@ -217,6 +236,18 @@ function BlockCard({
             <pre><span className="dim">running 19 tests</span><br /><span className="ok">test result: ok.</span> 19 passed; 0 failed<br /><span className="prompt">hyper-term %</span></pre>
           </div>
         )}
+        {payload.type === "human_shell_command" && (
+          <div className="terminal-surface">
+            <div className="terminal-title">
+              <span className="terminal-lights">● ● ●</span>
+              <span>Human shell</span>
+              <span>recorded evidence</span>
+            </div>
+            <pre>{String(
+              (payload.receipt as Record<string, unknown>)?.command,
+            )}</pre>
+          </div>
+        )}
         {payload.type === "review" && (
           <div className="review-ready">
             <span className="review-icon">✓</span>
@@ -248,20 +279,39 @@ function Composer({
         event.preventDefault();
         const form = new FormData(event.currentTarget);
         const text = String(form.get("brief") ?? "").trim();
+        const intent = String(form.get("intent") ?? "delegate") as
+          | "ask"
+          | "run"
+          | "delegate";
         if (!text) return;
         void submitIntent({
-          type: "submit_task_draft",
+          type: "submit_task_contract",
           task_id: taskId,
-          base_revision: revision,
-          text,
-          mode: "delegate",
+          expected_revision: revision,
+          intent,
+          goal: text,
+          scope: ["workspace"],
+          constraints: ["Every effect remains behind the permission broker"],
+          definition_of_done: ["Result and evidence are ready for review"],
+          attachments: [],
+          requested_capabilities: intent === "ask" ? [] : ["shell"],
+          attention_policy: "normal",
         });
       }}
     >
       <div className="composer-tools">
-        <span className="mode-chip">AGENT⌄</span>
+        <label className="mode-chip">
+          Intent
+          <select name="intent" defaultValue="delegate">
+            <option value="ask">Ask</option>
+            <option value="run">Run once</option>
+            <option value="delegate">Delegate</option>
+            <option value="drive" disabled>Drive unavailable</option>
+          </select>
+        </label>
         <button type="button" aria-label="Attach context">＋</button>
         <button type="button" aria-label="Push to talk">◉</button>
+        <span>0 bytes · 0 estimated tokens disclosed</span>
       </div>
       <textarea
         name="brief"
@@ -278,6 +328,7 @@ function Composer({
 function labelFor(kind: BlockEnvelope["kind"]): string {
   return ({
     task: "Task",
+    task_contract: "Task Contract",
     message: "Agent",
     operation: "Operation",
     approval: "Attention required",
@@ -286,5 +337,7 @@ function labelFor(kind: BlockEnvelope["kind"]): string {
     terminal: "Terminal",
     review: "Evidence",
     diagnostic: "Diagnostic",
+    agent_tool_call: "Agent tool call",
+    agent_plan: "Agent plan",
   } as const)[kind];
 }

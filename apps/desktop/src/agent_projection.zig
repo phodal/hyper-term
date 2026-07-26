@@ -348,11 +348,26 @@ fn appendCapabilityText(destination: []u8, length: *usize, value: []const u8) vo
 const AgentProjectionGroup = enum { none, activity, single };
 
 fn agentProjectionGroup(block: AgentBlockWire) AgentProjectionGroup {
-    if (!renderableAgentBlock(block) or std.mem.eql(u8, block.kind, "agent_plan")) return .none;
-    if (std.mem.eql(u8, block.kind, "agent_tool_call")) return .activity;
-    if (std.mem.eql(u8, block.kind, "message") and
+    if (intentionallyHiddenAgentBlock(block)) return .none;
+    if (validGenUiArtifactBlock(block)) return .none;
+    const renderable = renderableAgentBlock(block);
+    if (renderable and std.mem.eql(u8, block.kind, "agent_plan")) return .none;
+    if (renderable and std.mem.eql(u8, block.kind, "agent_tool_call")) return .activity;
+    if (renderable and std.mem.eql(u8, block.kind, "message") and
         parseAgentMessageRole(block.payload.role.?) == .thought) return .activity;
     return .single;
+}
+
+fn intentionallyHiddenAgentBlock(block: AgentBlockWire) bool {
+    if (std.mem.eql(u8, block.kind, "agent_plan") and
+        std.mem.eql(u8, block.payload.type, "agent_plan") and
+        block.payload.entries != null and block.payload.entries.?.len == 0) return true;
+    if (std.mem.eql(u8, block.kind, "message") and
+        std.mem.eql(u8, block.payload.type, "message") and
+        block.payload.role != null and block.payload.text != null and
+        std.mem.eql(u8, block.payload.role.?, "agent") and
+        visibleAgentMessageText(block.payload.text.?).len == 0) return true;
+    return false;
 }
 
 fn projectedAgentBlockCount(blocks: []const AgentBlockWire) usize {
@@ -417,7 +432,7 @@ fn projectAgentBlocks(model: *Model, blocks: []const AgentBlockWire) void {
         else
             &model.agent_blocks[model.agent_block_count];
         if (!continues) view.id = stableAgentBlockId(block.block_id, block_index);
-        if (std.mem.eql(u8, block.kind, "message")) {
+        if (renderableAgentBlock(block) and std.mem.eql(u8, block.kind, "message")) {
             const role = parseAgentMessageRole(block.payload.role.?);
             if (role == .thought) {
                 if (view.content_len > 0) appendActivitySlice(view, "\n\n");
@@ -431,12 +446,18 @@ fn projectAgentBlocks(model: *Model, blocks: []const AgentBlockWire) void {
                 view.role = role;
                 copyAgentBlockContent(view, visibleAgentMessageText(block.payload.text.?));
             }
-        } else if (std.mem.eql(u8, block.kind, "operation")) {
+        } else if (renderableAgentBlock(block) and std.mem.eql(u8, block.kind, "operation")) {
             projectOperationBlock(view, block);
-        } else if (std.mem.eql(u8, block.kind, "approval")) {
+        } else if (renderableAgentBlock(block) and std.mem.eql(u8, block.kind, "approval")) {
             projectApprovalBlock(view, block, blocks);
-        } else if (std.mem.eql(u8, block.kind, "agent_tool_call")) {
+        } else if (renderableAgentBlock(block) and std.mem.eql(u8, block.kind, "task_contract")) {
+            projectTaskContractBlock(view, block);
+        } else if (renderableAgentBlock(block) and std.mem.eql(u8, block.payload.type, "human_shell_command")) {
+            projectHumanShellBlock(view, block);
+        } else if (renderableAgentBlock(block) and std.mem.eql(u8, block.kind, "agent_tool_call")) {
             appendAgentToolCall(view, block.payload.call.?);
+        } else {
+            projectDiagnosticFallback(view, block);
         }
         if (!continues) model.agent_block_count += 1;
     }
@@ -449,6 +470,59 @@ fn projectAgentBlocks(model: *Model, blocks: []const AgentBlockWire) void {
         }
     }
     model.agent_projection_session_id = model.active_session_id;
+}
+
+fn projectTaskContractBlock(view: *AgentBlockView, block: AgentBlockWire) void {
+    const contract = block.payload.contract.?;
+    view.kind = .contract;
+    view.role = .system;
+    copyActivityTitle(view, "Task Contract");
+    copyActivityMeta(view, contract.draft.intent);
+    appendActivitySlice(view, contract.draft.goal);
+    appendActivityFmt(view, "\n\nrevision: {d}\ndigest: {s}", .{ contract.revision, contract.digest[0..12] });
+}
+
+fn projectHumanShellBlock(view: *AgentBlockView, block: AgentBlockWire) void {
+    const receipt = block.payload.receipt.?;
+    view.kind = .human_shell;
+    view.role = .user;
+    copyActivityTitle(view, "Human shell command");
+    copyActivityMeta(view, if (receipt.exit_code == 0) "succeeded" else "completed");
+    appendActivitySlice(view, receipt.command);
+    appendActivityFmt(view, "\n\ncwd: {s}\ncommand digest: {s}", .{ receipt.cwd, receipt.command_digest[0..12] });
+    if (receipt.exit_code) |exit_code| appendActivityFmt(view, "\nexit: {d}", .{exit_code});
+}
+
+fn projectDiagnosticFallback(view: *AgentBlockView, block: AgentBlockWire) void {
+    view.kind = .diagnostic;
+    view.role = .system;
+    copyActivityTitle(view, if (std.mem.eql(u8, block.kind, "diagnostic"))
+        "Agent diagnostic"
+    else
+        "Unsupported Agent block");
+    copyActivityMeta(view, block.kind);
+    appendActivitySlice(
+        view,
+        "No trusted Native renderer accepted this block. It is displayed as inert text and exposes no actions.\n\n",
+    );
+    appendActivityFmt(view, "kind: {s}\npayload_type: {s}\n", .{ block.kind, block.payload.type });
+    appendActivityFmt(view, "schema_version: {d}\nblock_revision: {d}\n", .{ block.schema_version, block.block_revision });
+    if (block.block_id) |value| appendActivityFmt(view, "block_id: {s}\n", .{value});
+    if (block.render_slot) |value| appendActivityFmt(view, "render_slot: {s}\n", .{value});
+    if (block.trust_class) |value| appendActivityFmt(view, "trust_class: {s}\n", .{value});
+    if (block.lifecycle) |value| appendActivityFmt(view, "lifecycle: {s}\n", .{value});
+    if (block.attention) |value| appendActivityFmt(view, "attention: {s}\n", .{value});
+    if (block.payload.title) |value| appendActivityFmt(view, "title: {s}\n", .{value});
+    if (block.payload.code) |value| appendActivityFmt(view, "code: {s}\n", .{value});
+    if (block.payload.message) |value| appendActivityFmt(view, "message: {s}\n", .{value});
+    if (block.payload.summary) |value| appendActivityFmt(view, "summary: {s}\n", .{value});
+    if (block.payload.executor) |value| appendActivityFmt(view, "executor: {s}\n", .{value});
+    if (block.payload.succeeded) |value| appendActivityFmt(view, "succeeded: {}\n", .{value});
+    if (block.payload.outcome) |value| appendActivityFmt(view, "outcome: {s}\n", .{value});
+    if (block.payload.terminal_id) |value| appendActivityFmt(view, "terminal_id: {s}\n", .{value});
+    if (block.payload.command) |value| appendActivityFmt(view, "command: {s}\n", .{value});
+    if (block.payload.byte_count) |value| appendActivityFmt(view, "byte_count: {d}\n", .{value});
+    if (block.payload.exit_code) |value| appendActivityFmt(view, "exit_code: {d}\n", .{value});
 }
 
 fn validGenUiArtifactBlock(block: AgentBlockWire) bool {
@@ -530,6 +604,21 @@ fn renderableAgentBlock(block: AgentBlockWire) bool {
     if (std.mem.eql(u8, block.kind, "agent_plan")) {
         return std.mem.eql(u8, block.payload.type, "agent_plan") and
             block.payload.entries != null and block.payload.entries.?.len > 0;
+    }
+    if (std.mem.eql(u8, block.kind, "task_contract")) {
+        return std.mem.eql(u8, block.payload.type, "task_contract") and
+            block.payload.contract != null and
+            block.payload.contract.?.schema_version == 1 and
+            block.payload.contract.?.revision > 0 and
+            block.payload.contract.?.draft.goal.len > 0 and
+            isSha256(block.payload.contract.?.digest);
+    }
+    if (std.mem.eql(u8, block.kind, "terminal") and
+        std.mem.eql(u8, block.payload.type, "human_shell_command"))
+    {
+        return block.payload.receipt != null and
+            block.payload.receipt.?.command.len > 0 and
+            isSha256(block.payload.receipt.?.command_digest);
     }
     const trusted = block.trust_class != null and
         std.mem.eql(u8, block.trust_class.?, "trusted_chrome");

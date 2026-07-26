@@ -5,6 +5,10 @@
 - Depends on: [ADR 0002](0002-runtime-authority-boundaries.md),
   [ADR 0008](0008-license-scoped-warp-reuse.md)
 
+> Capability note (2026-07-25): Computer Use remains a planned sibling driver.
+> The shipped adapters are ACP and local/remote MCP; an enum mention is not an
+> advertised Computer Use implementation.
+
 ## Context
 
 Hyper Term needs first-class agent sessions and tools without nesting every

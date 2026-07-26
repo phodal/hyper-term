@@ -646,6 +646,8 @@ mod tests {
         }
         let workspace = workspace.canonicalize().unwrap();
         let mut profile = SandboxProfile {
+            profile_id: hyper_term_protocol::SandboxProfileId::AgentWorkspace,
+            profile_revision: hyper_term_protocol::SANDBOX_PROFILE_REVISION,
             enforcement: SandboxEnforcement::Native,
             filesystem: SandboxFileSystemPolicy::default(),
             network: SandboxNetworkPolicy::Offline,
@@ -654,6 +656,7 @@ mod tests {
             process: SandboxProcessPolicy::default(),
             resources: SandboxResourceLimits::default(),
             lifetime: SandboxLifetime::OneTask,
+            additional_permissions: Default::default(),
         };
         profile
             .process

@@ -1,7 +1,8 @@
-export const BLOCK_SCHEMA_VERSION = 2;
+export const BLOCK_SCHEMA_VERSION = 4;
 
 export type BlockKind =
   | "task"
+  | "task_contract"
   | "message"
   | "operation"
   | "approval"
@@ -9,7 +10,9 @@ export type BlockKind =
   | "artifact"
   | "terminal"
   | "review"
-  | "diagnostic";
+  | "diagnostic"
+  | "agent_tool_call"
+  | "agent_plan";
 
 export type BlockLifecycle =
   | "draft"
@@ -91,11 +94,17 @@ export type UiIntent =
     decision: "allow_once" | "reject_once" | "cancelled";
   }
   | {
-    type: "submit_task_draft";
+    type: "submit_task_contract";
     task_id: string;
-    base_revision: number;
-    text: string;
-    mode: "ask" | "run" | "drive" | "delegate";
+    expected_revision: number;
+    intent: "ask" | "run" | "delegate";
+    goal: string;
+    scope: string[];
+    constraints: string[];
+    definition_of_done: string[];
+    attachments: Array<{ kind: string; locator: string }>;
+    requested_capabilities: string[];
+    attention_policy: "quiet" | "normal" | "urgent";
   }
   | {
     type: "select_diff_hunks";

@@ -75,6 +75,7 @@ pub fn DesktopView(
                     58 + @min(text_extent, agent_timeline_line_height * 5)
                 else
                     30,
+                .contract, .human_shell, .diagnostic => 42 + @min(text_extent, agent_timeline_line_height * 8),
             };
         }
 
@@ -105,6 +106,8 @@ pub fn DesktopView(
                 model.agent_tier2_result_count == 0 and
                 !model.agent_plan_visible and
                 !model.agent_goal_visible and
+                !model.hasAgentInboxAttention() and
+                !model.agentLocalMcpPanelOpen() and
                 !model.agentRemoteMcpPanelOpen())
             {
                 const empty_timeline = ui.column(.{
@@ -154,6 +157,7 @@ pub fn DesktopView(
             const content = if (model.activeAgentApproval() == null and
                 model.agent_tier2_result_count == 0 and
                 !model.agent_plan_visible and !model.agent_goal_visible and
+                !model.agentLocalMcpPanelOpen() and
                 !model.agentRemoteMcpPanelOpen())
                 transcript
             else
@@ -161,12 +165,43 @@ pub fn DesktopView(
                     transcript,
                     agentContextShelfNode(ui, model),
                 });
-            if (model.hasAgentEditor()) return content;
+            const with_attention = if (model.hasAgentInboxAttention())
+                ui.column(.{ .grow = 1, .gap = 4 }, .{
+                    agentAttentionInboxNode(ui, model),
+                    content,
+                })
+            else
+                content;
+            if (model.hasAgentEditor()) return with_attention;
             return ui.column(.{
                 .grow = 1,
                 .padding = 10,
                 .semantics = .{ .label = "Agent reading rail" },
-            }, .{content});
+            }, .{with_attention});
+        }
+
+        fn agentAttentionInboxNode(ui: *Ui, model: *const Model) Ui.Node {
+            return ui.row(.{
+                .gap = 8,
+                .padding = 8,
+                .cross = .center,
+                .style_tokens = .{ .background = .surface_subtle, .radius = .md },
+                .semantics = .{ .label = "Attention inbox item" },
+            }, .{
+                ui.icon(.{ .width = 13, .height = 13, .style_tokens = .{ .foreground = .warning } }, "alert"),
+                ui.column(.{ .gap = 2, .grow = 1 }, .{
+                    ui.text(.{}, model.agentInboxAttentionTitle()),
+                    ui.text(.{ .size = .sm, .style_tokens = .{ .foreground = .text_muted } }, model.agentInboxAttentionSummary()),
+                }),
+                ui.el(.badge, .{ .variant = .secondary, .text = model.agentInboxAttentionKind() }, .{}),
+                ui.button(.{
+                    .size = .sm,
+                    .variant = .outline,
+                    .on_press = .acknowledge_agent_attention,
+                    .disabled = model.agentInboxAttentionAckDisabled(),
+                    .semantics = .{ .label = "Acknowledge attention item" },
+                }, "Acknowledge"),
+            });
         }
 
         fn agentContextShelfNode(ui: *Ui, model: *const Model) Ui.Node {
@@ -191,10 +226,71 @@ pub fn DesktopView(
                     agentGoalNode(ui, model)
                 else
                     ui.el(.stack, .{}, .{}),
+                if (model.agentLocalMcpPanelOpen())
+                    agentLocalMcpNode(ui, model)
+                else
+                    ui.el(.stack, .{}, .{}),
                 if (model.agentRemoteMcpPanelOpen())
                     agentRemoteMcpNode(ui, model)
                 else
                     ui.el(.stack, .{}, .{}),
+            });
+        }
+
+        fn agentLocalMcpNode(ui: *Ui, model: *const Model) Ui.Node {
+            const summary = model.agentLocalMcpSummary(ui.arena);
+            const servers = model.agentLocalMcpServers();
+            const rows = ui.arena.alloc(Ui.Node, servers.len) catch {
+                ui.failed = true;
+                return ui.column(.{}, .{});
+            };
+            for (servers, rows) |*server, *row| {
+                row.* = agentLocalMcpServerNode(ui, server);
+                row.key = .{ .int = server.index };
+            }
+            return ui.el(.card, .{
+                .semantics = .{ .label = "Local MCP servers" },
+            }, .{ui.column(.{ .gap = 6, .padding = 7 }, .{
+                ui.row(.{ .gap = 7, .cross = .center }, .{
+                    ui.icon(.{ .width = 13, .height = 13, .style_tokens = .{ .foreground = .accent } }, "terminal"),
+                    ui.column(.{ .gap = 2, .grow = 1 }, .{
+                        ui.text(.{}, summary),
+                        ui.text(.{ .size = .sm, .style_tokens = .{ .foreground = .text_muted } }, "Rust owns the pinned executable, sandbox, catalog, and every approval."),
+                    }),
+                    ui.button(.{ .size = .sm, .variant = .outline, .icon = "refresh-cw", .on_press = .refresh_agent_local_mcp, .disabled = model.agentLocalMcpRefreshDisabled(), .semantics = .{ .label = "Refresh Local MCP servers" } }, "Refresh"),
+                    ui.button(.{ .size = .sm, .variant = .ghost, .on_press = .toggle_agent_local_mcp, .semantics = .{ .label = "Collapse Local MCP servers" } }, "Collapse"),
+                }),
+                if (model.hasAgentLocalMcpError())
+                    ui.text(.{ .wrap = true, .style_tokens = .{ .foreground = .destructive } }, model.agentLocalMcpError())
+                else
+                    ui.el(.stack, .{}, .{}),
+                ui.column(.{ .gap = 5 }, .{rows}),
+            })});
+        }
+
+        fn agentLocalMcpServerNode(ui: *Ui, server: anytype) Ui.Node {
+            return ui.row(.{
+                .gap = 8,
+                .padding = 6,
+                .cross = .center,
+                .style_tokens = .{ .background = .surface_subtle, .radius = .md },
+                .semantics = .{ .label = ui.fmt("Local MCP server {s}", .{server.serverId()}) },
+            }, .{
+                ui.column(.{ .gap = 2, .grow = 1 }, .{
+                    ui.row(.{ .gap = 6, .cross = .center }, .{
+                        ui.text(.{}, server.serverId()),
+                        ui.el(.badge, .{ .variant = .secondary, .text = server.statusLabel() }, .{}),
+                    }),
+                    ui.text(.{ .size = .sm, .style_tokens = .{ .foreground = .text_muted } }, server.credentialLabel()),
+                    ui.text(.{ .size = .sm, .style_tokens = .{ .foreground = .text_muted } }, ui.fmt("{s} · {s}", .{ server.runtimeLabel(), server.toolSummary(ui.arena) })),
+                }),
+                ui.button(.{
+                    .size = .sm,
+                    .variant = .outline,
+                    .on_press = Msg{ .launch_agent_local_mcp = server.index },
+                    .disabled = server.launch_disabled,
+                    .semantics = .{ .label = ui.fmt("Launch Local MCP server {s}", .{server.serverId()}) },
+                }, server.actionLabel()),
             });
         }
 
@@ -404,7 +500,54 @@ pub fn DesktopView(
                 .tool_call, .plan => agentActivityNode(ui, block),
                 .operation => agentOperationNode(ui, block),
                 .approval => agentApprovalNode(ui, model, block),
+                .contract, .human_shell => agentEvidenceNode(ui, block),
+                .diagnostic => agentDiagnosticNode(ui, block),
             };
+        }
+
+        fn agentEvidenceNode(ui: *Ui, block: anytype) Ui.Node {
+            const evidence_icon = if (block.kind == .contract)
+                ui.icon(.{ .width = 13, .height = 13, .style_tokens = .{ .foreground = .accent } }, "check-circle")
+            else
+                ui.icon(.{ .width = 13, .height = 13, .style_tokens = .{ .foreground = .accent } }, "terminal");
+            return ui.el(.card, .{
+                .global_key = canvas.uiKey(block.id),
+                .semantics = .{ .label = block.activityTitle() },
+            }, .{
+                ui.column(.{ .gap = 5, .padding = 8 }, .{
+                    ui.row(.{ .gap = 6, .cross = .center }, .{
+                        evidence_icon,
+                        ui.text(.{ .grow = 1 }, block.activityTitle()),
+                        ui.el(.badge, .{ .variant = .secondary, .text = block.activityMeta() }, .{}),
+                    }),
+                    ui.text(.{ .wrap = true }, block.content()),
+                    if (block.truncated)
+                        ui.text(.{ .size = .sm, .style_tokens = .{ .foreground = .warning } }, "Evidence clipped to 8 KiB in this view.")
+                    else
+                        ui.el(.stack, .{}, .{}),
+                }),
+            });
+        }
+
+        fn agentDiagnosticNode(ui: *Ui, block: anytype) Ui.Node {
+            return ui.el(.card, .{
+                .global_key = canvas.uiKey(block.id),
+                .style_tokens = .{ .border_color = .warning },
+                .semantics = .{ .label = "Agent protocol diagnostic" },
+            }, .{
+                ui.column(.{ .gap = 5, .padding = 8 }, .{
+                    ui.row(.{ .gap = 6, .cross = .center }, .{
+                        ui.icon(.{ .width = 13, .height = 13, .style_tokens = .{ .foreground = .warning } }, "alert"),
+                        ui.text(.{ .grow = 1 }, block.activityTitle()),
+                        ui.text(.{ .size = .sm, .style_tokens = .{ .foreground = .text_muted } }, block.activityMeta()),
+                    }),
+                    ui.text(.{ .wrap = true }, block.content()),
+                    if (block.truncated)
+                        ui.text(.{ .size = .sm, .style_tokens = .{ .foreground = .warning } }, "Diagnostic clipped to 8 KiB in this view.")
+                    else
+                        ui.el(.stack, .{}, .{}),
+                }),
+            });
         }
 
         fn agentMessageNode(ui: *Ui, model: *const Model, block: anytype) Ui.Node {

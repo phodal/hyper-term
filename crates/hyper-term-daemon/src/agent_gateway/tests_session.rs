@@ -51,7 +51,12 @@ done
         assert_eq!(request(gateway.address(), &token, 4, "POST").await.0, 200);
         let turn_path = format!("/agent/session/turn?token={token}&session_id=4");
         assert_eq!(
-            request_path(gateway.address(), &turn_path, "POST", b"Keep working")
+            request_path(
+                gateway.address(),
+                &turn_path,
+                "POST",
+                &agent_turn_request("Keep working"),
+            )
                 .await
                 .0,
             StatusCode::ACCEPTED.as_u16()
@@ -218,7 +223,7 @@ done
                 gateway.address(),
                 &format!("/agent/session/turn?token={token}&session_id=8"),
                 "POST",
-                b"Use ACP",
+                &agent_turn_request("Use ACP"),
             )
             .await
             .0,
@@ -333,7 +338,7 @@ done
                 first.address(),
                 &turn_path,
                 "POST",
-                b"Remember this durable prompt",
+                &agent_turn_request("Remember this durable prompt"),
             )
             .await
             .0,

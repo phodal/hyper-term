@@ -9,7 +9,7 @@
 
 ## Engineering rules
 
-- Keep `hyper-term-core` independent from Tauri so it can power native, daemon, or test adapters.
+- Keep `hyper-term-core` independent from every desktop/rendering framework so it can power native, daemon, or test adapters.
 - Use ordered channels for PTY output; do not emit one frontend event per byte or character.
 - Keep context capture explicit, size bounded, and local unless the user chooses a provider.
 - Add a test for every protocol or lifecycle change.

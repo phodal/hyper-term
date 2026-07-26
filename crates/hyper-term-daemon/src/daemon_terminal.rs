@@ -1,5 +1,15 @@
 use super::*;
 
+fn sandbox_backend_version(backend: SandboxBackendKind) -> &'static str {
+    match backend {
+        SandboxBackendKind::MacOsSeatbelt => "seatbelt-v1",
+        SandboxBackendKind::LimaVm => "lima-v1",
+        SandboxBackendKind::LinuxBubblewrap => "bubblewrap-v1",
+        SandboxBackendKind::WindowsRestrictedToken => "windows-restricted-token-v1",
+        SandboxBackendKind::TestOnlyUnenforced => "test-only-unenforced-v1",
+    }
+}
+
 impl DaemonState {
     pub fn dispatch_terminal(
         &self,
@@ -10,6 +20,7 @@ impl DaemonState {
     ) -> Result<TerminalId, DaemonError> {
         let record = self.operation(operation_id)?;
         validate_operation_scope(&record, task_id, expected_revision)?;
+        self.require_operation_contract(&record)?;
         if record.state != OperationState::Authorized {
             return Err(DaemonError::OperationNotAuthorized(record.state));
         }
@@ -53,6 +64,7 @@ impl DaemonState {
                     operation_id,
                     expected_revision + 1,
                     &authorized.plan.compiled,
+                    SandboxReceiptEvidence::for_authorization(&authorized),
                     started_at_ms,
                     finished_at_ms,
                     SandboxOutcome::Denied,
@@ -71,6 +83,24 @@ impl DaemonState {
             }
         };
         let terminal_id = session.id();
+        let process =
+            session
+                .process_id()
+                .map(|process_id| hyper_term_protocol::TaskProcessIdentity {
+                    terminal_id,
+                    operation_id,
+                    process_id,
+                    start_token: Sha256::digest(
+                        format!(
+                            "{task_id}:{operation_id}:{terminal_id}:{process_id}:{started_at_ms}"
+                        )
+                        .as_bytes(),
+                    )
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect(),
+                    registered_at_ms: started_at_ms,
+                });
         let subscription = session.subscribe(0);
         lock(&self.inner.terminal_contexts)?.insert(
             terminal_id,
@@ -82,6 +112,8 @@ impl DaemonState {
         lock(&self.inner.sandbox_executions)?.insert(
             terminal_id,
             SandboxExecutionContext {
+                lease_id: authorized.lease_id,
+                approval_correlation: authorized.approval_correlation.clone(),
                 compiled: authorized.plan.compiled.clone(),
                 started_at_ms,
                 scratch_directory: authorized.scratch_directory.clone(),
@@ -97,6 +129,7 @@ impl DaemonState {
                 terminal_id,
                 command,
                 size,
+                process,
             },
         }) {
             let _ = session.close();
@@ -107,6 +140,10 @@ impl DaemonState {
                 operation_id,
                 expected_revision + 1,
                 &authorized.plan.compiled,
+                SandboxReceiptEvidence {
+                    supervision_lost: true,
+                    ..SandboxReceiptEvidence::for_authorization(&authorized)
+                },
                 started_at_ms,
                 now_ms().unwrap_or(started_at_ms),
                 SandboxOutcome::Unknown,
@@ -148,6 +185,10 @@ impl DaemonState {
                 operation_id,
                 expected_revision + 1,
                 &authorized.plan.compiled,
+                SandboxReceiptEvidence {
+                    supervision_lost: true,
+                    ..SandboxReceiptEvidence::for_authorization(&authorized)
+                },
                 started_at_ms,
                 now_ms().unwrap_or(started_at_ms),
                 SandboxOutcome::Unknown,
@@ -197,20 +238,62 @@ impl DaemonState {
         operation_id: OperationId,
         operation_revision: u64,
         compiled: &CompiledSandboxProfile,
+        evidence: SandboxReceiptEvidence,
         started_at_ms: u64,
         finished_at_ms: u64,
         outcome: SandboxOutcome,
         exit_code: Option<u32>,
     ) -> Result<(), DaemonError> {
+        let operation = self.operation(operation_id)?;
+        let OperationAction::Shell { command } = operation.action else {
+            return Err(DaemonError::UnsupportedTerminalAction);
+        };
+        let execution_class = match compiled.profile.enforcement {
+            SandboxEnforcement::Native => SandboxExecutionClass::Transparent,
+            SandboxEnforcement::IsolatedTask => SandboxExecutionClass::SandboxedOpaque,
+        };
         let receipt = SandboxReceipt {
+            operation_id: Some(operation_id),
+            operation_revision: Some(operation_revision),
+            actor: Some(Actor::System),
+            driver: Some(match compiled.profile.enforcement {
+                SandboxEnforcement::Native => "terminal".into(),
+                SandboxEnforcement::IsolatedTask => "isolated_task".into(),
+            }),
+            executable: Some(SandboxExecutableIdentity {
+                path: command.program.into(),
+                sha256: None,
+            }),
+            command_digest: Some(compiled.action_digest.clone()),
+            cwd: command.cwd,
+            worktree_revision: evidence.worktree_revision,
             backend: compiled.backend,
+            backend_version: Some(sandbox_backend_version(compiled.backend).into()),
             enforced: compiled.enforced,
             profile_digest: compiled.profile_digest.clone(),
             action_digest: compiled.action_digest.clone(),
+            lease_id: Some(evidence.lease_id),
+            lease_scope: Some(compiled.profile.lifetime),
+            approval_correlation: Some(evidence.approval_correlation),
             started_at_ms,
             finished_at_ms,
+            cancelled: evidence.cancelled,
+            timed_out: evidence.timed_out,
+            supervision_lost: evidence.supervision_lost,
             outcome,
             exit_code,
+            resource_summary: Some(SandboxResourceSummary {
+                limits: compiled.profile.resources.clone(),
+                peak_memory_bytes: None,
+                output_bytes: None,
+            }),
+            network_summary: Some(SandboxNetworkSummary {
+                policy: compiled.profile.network.clone(),
+                allowed_requests: None,
+                denied_requests: None,
+            }),
+            result_digests: evidence.result_digests,
+            execution_class: Some(execution_class),
             violations: Vec::new(),
         };
         self.record(NewEvent {
@@ -278,6 +361,51 @@ impl DaemonState {
         {
             let _ = self.inner.terminals.close(terminal_id);
             lock(&self.inner.terminal_contexts)?.remove(&terminal_id);
+            return Err(error.into());
+        }
+        Ok(terminal_id)
+    }
+
+    /// Opens a normal user shell while enabling the reviewed shell-integration
+    /// evidence channel for one existing task. The token is consumed and
+    /// unset by the shipped zsh/bash snippets before user commands run; raw
+    /// OSC 133/633 output without this token remains presentation-only data.
+    pub fn open_recorded_user_shell(
+        &self,
+        task_id: TaskId,
+        cwd: Option<PathBuf>,
+        size: TerminalSize,
+    ) -> Result<TerminalId, DaemonError> {
+        self.require_task(task_id)?;
+        let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let shell = UserShellConfig {
+            cwd,
+            environment: std::collections::BTreeMap::from([
+                ("HYPER_TERM_SHELL_RECORDING".into(), "1".into()),
+                ("HYPER_TERM_SHELL_TOKEN".into(), token.clone()),
+            ]),
+            ..UserShellConfig::default()
+        };
+        let session =
+            self.inner
+                .terminals
+                .spawn_user_shell(&shell, &size, TerminalConfig::default())?;
+        let terminal_id = session.id();
+        let subscription = session.subscribe(0);
+        lock(&self.inner.terminal_contexts)?.insert(terminal_id, TerminalContext::UserShell);
+        lock(&self.inner.shell_recorders)?.insert(
+            terminal_id,
+            crate::shell_integration::ShellRecorder::new(task_id, terminal_id, token),
+        );
+
+        let daemon = self.clone();
+        if let Err(error) = thread::Builder::new()
+            .name(format!("hyperd-recorded-user-shell-{terminal_id}"))
+            .spawn(move || daemon.monitor_terminal(session, subscription, terminal_id))
+        {
+            let _ = self.inner.terminals.close(terminal_id);
+            lock(&self.inner.terminal_contexts)?.remove(&terminal_id);
+            lock(&self.inner.shell_recorders)?.remove(&terminal_id);
             return Err(error.into());
         }
         Ok(terminal_id)
@@ -527,6 +655,7 @@ impl DaemonState {
         loop {
             match subscription.receiver.recv() {
                 Ok(TerminalEvent::Output(chunk)) => {
+                    self.observe_shell_recording(&session, terminal_id, &chunk.bytes);
                     if let Some(context) = operation_context {
                         observation.observe(chunk.sequence, chunk.bytes.len() as u64);
                         self.flush_observation_if_needed(
@@ -587,6 +716,40 @@ impl DaemonState {
                     break;
                 }
             }
+        }
+    }
+
+    fn observe_shell_recording(
+        &self,
+        session: &TerminalSessionHandle,
+        terminal_id: TerminalId,
+        bytes: &[u8],
+    ) {
+        let receipts = lock(&self.inner.shell_recorders)
+            .ok()
+            .and_then(|mut recorders| {
+                recorders
+                    .get_mut(&terminal_id)
+                    .map(|recorder| recorder.observe(bytes))
+            })
+            .unwrap_or_default();
+        if receipts.is_empty() {
+            return;
+        }
+        let snapshot = session.snapshot();
+        let retained_start = snapshot
+            .total_bytes
+            .saturating_sub(snapshot.tail.len() as u64);
+        for mut receipt in receipts {
+            receipt.transcript.retained = receipt.transcript.start_byte >= retained_start;
+            let _ = self.record(NewEvent {
+                task_id: receipt.task_id,
+                run_id: None,
+                operation_id: None,
+                causation_id: None,
+                correlation_id: None,
+                payload: DomainEvent::HumanShellCommandRecorded { receipt },
+            });
         }
     }
 
@@ -673,6 +836,10 @@ impl DaemonState {
                         context.operation_id,
                         operation_revision,
                         &execution.compiled,
+                        SandboxReceiptEvidence {
+                            cancelled,
+                            ..SandboxReceiptEvidence::for_execution(execution)
+                        },
                         execution.started_at_ms,
                         now_ms().unwrap_or(execution.started_at_ms),
                         outcome,
@@ -687,6 +854,9 @@ impl DaemonState {
         }
         if let Ok(mut leases) = lock(&self.inner.input_leases) {
             leases.remove(&terminal_id);
+        }
+        if let Ok(mut recorders) = lock(&self.inner.shell_recorders) {
+            recorders.remove(&terminal_id);
         }
         if let Some(execution) = sandbox_execution {
             cleanup_scratch_directory(&execution.scratch_directory);
@@ -784,6 +954,8 @@ impl DaemonState {
             let envelope = authority.journal.prepare(event)?;
             let mut next_operations = authority.operations.clone();
             next_operations.apply(&envelope)?;
+            let mut next_orchestration = authority.orchestration.clone();
+            next_orchestration.apply(&envelope)?;
             let mut next_projector = authority
                 .projectors
                 .get(&envelope.task_id)
@@ -792,6 +964,7 @@ impl DaemonState {
             let patch = next_projector.apply(&envelope)?;
             authority.journal.append_envelope(envelope.clone())?;
             authority.operations = next_operations;
+            authority.orchestration = next_orchestration;
             authority
                 .projectors
                 .insert(envelope.task_id, next_projector);

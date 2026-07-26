@@ -379,6 +379,7 @@ mod tests {
             task_id: TaskId::new(),
             operation_id: OperationId::new(),
             revision: 3,
+            task_contract: None,
             kind: OperationKind::Shell,
             action: OperationAction::Shell {
                 command: TerminalCommand {

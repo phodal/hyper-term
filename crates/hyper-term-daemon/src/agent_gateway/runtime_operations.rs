@@ -563,24 +563,74 @@ impl AgentGatewayRuntime {
         &self,
         session_id: u16,
         prompt: String,
+        contract_draft: hyper_term_protocol::TaskContractDraft,
     ) -> Result<AgentTurnResponse, SessionError> {
         let prompt = prompt.trim().to_owned();
         if prompt.is_empty() || prompt.len() > MAX_PROMPT_BYTES {
             return Err(SessionError::PromptTooLarge);
         }
         let session = self.session(session_id)?;
-        {
-            let mut progress = session.progress.lock().map_err(|_| SessionError::Lock)?;
-            if matches!(
-                progress.status,
-                AgentStatus::Running | AgentStatus::Cancelling | AgentStatus::WaitingApproval
-            ) {
-                return Err(SessionError::Busy);
-            }
-            progress.status = AgentStatus::Running;
-            progress.turn_id = None;
-            progress.failure = None;
+        let mut progress = session.progress.lock().map_err(|_| SessionError::Lock)?;
+        if matches!(
+            progress.status,
+            AgentStatus::Running | AgentStatus::Cancelling | AgentStatus::WaitingApproval
+        ) {
+            return Err(SessionError::Busy);
         }
+        let expected_contract_revision = self
+            .config
+            .daemon
+            .task_contract(session.task_id)
+            .map_err(|_| SessionError::Daemon)?
+            .map(|contract| contract.revision);
+        let contract = self
+            .config
+            .daemon
+            .record_task_contract(session.task_id, expected_contract_revision, contract_draft)
+            .map_err(|_| SessionError::Daemon)?;
+        if contract.draft.intent == hyper_term_protocol::TaskIntent::Drive {
+            return Err(SessionError::Unsupported);
+        }
+        let contract_binding = hyper_term_protocol::TaskContractBinding {
+            contract_id: contract.contract_id,
+            contract_revision: contract.revision,
+            contract_digest: contract.digest.clone(),
+        };
+        let payload_digest = Sha256::digest(prompt.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let disclosure = hyper_term_protocol::ModelDisclosureReceipt {
+            schema_version: hyper_term_protocol::ORCHESTRATION_SCHEMA_VERSION,
+            disclosure_id: hyper_term_protocol::ModelDisclosureId::new(),
+            task_id: session.task_id,
+            contract: contract_binding.clone(),
+            provider_id: session.provider_id.clone(),
+            adapter_protocol: match session.client.protocol() {
+                StructuredAgentProtocol::Acp => "acp",
+                StructuredAgentProtocol::CodexAppServerV2 => "codex_app_server_v2",
+                StructuredAgentProtocol::ClaudeStreamJson => "claude_stream_json",
+                StructuredAgentProtocol::Mcp20251125 => "mcp_2025_11_25",
+            }
+            .into(),
+            disclosed_bytes: prompt.len() as u64,
+            estimated_tokens: (prompt.len() as u64).div_ceil(4),
+            provider_reported_input_tokens: None,
+            payload_digest,
+            ranges: vec![hyper_term_protocol::DisclosureRange {
+                source_kind: "task_goal".into(),
+                source_digest: Sha256::digest(prompt.as_bytes())
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect(),
+                byte_count: prompt.len() as u64,
+                redacted: false,
+            }],
+        };
+        progress.status = AgentStatus::Running;
+        progress.turn_id = None;
+        progress.failure = None;
+        drop(progress);
         self.config
             .daemon
             .append_message(
@@ -595,7 +645,7 @@ impl AgentGatewayRuntime {
         let worker_session = Arc::clone(&session);
         std::thread::Builder::new()
             .name(format!("hyper-term-agent-{session_id}"))
-            .spawn(move || run_turn(worker_session, daemon, prompt))
+            .spawn(move || run_turn(worker_session, daemon, prompt, contract_binding, disclosure))
             .map_err(|_| {
                 set_progress_failed(&session, "Agent turn worker could not start");
                 SessionError::Thread

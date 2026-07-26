@@ -8,9 +8,10 @@ use std::collections::BTreeMap;
 
 use hyper_term_drivers::{AgentSessionCapabilities, AgentSessionConfigValue, AgentThreadGoal};
 use hyper_term_protocol::{
-    AcceptedGenUiArtifact, ApprovalDetailDigest, ArtifactId, BlockDocument, EventEnvelope,
-    LocalMcpServerRuntimeReceipt, LocalMcpToolCallReceipt, OperationId, OperationState,
-    PermissionDecision, RemoteMcpServerRuntimeReceipt, RemoteMcpToolCallReceipt, TaskId,
+    AcceptedGenUiArtifact, ApprovalDetailDigest, ArtifactId, AttentionInbox, BlockDocument,
+    EventEnvelope, LocalMcpServerRuntimeReceipt, LocalMcpToolCallReceipt, OperationId,
+    OperationState, PermissionDecision, RemoteMcpServerRuntimeReceipt, RemoteMcpToolCallReceipt,
+    TaskContractDraft, TaskId,
 };
 use hyper_term_sandbox::{IsolatedChange, IsolatedTaskTermination};
 use serde::{Deserialize, Serialize};
@@ -133,6 +134,7 @@ pub(super) struct AgentSnapshotResponse {
 #[derive(Serialize)]
 pub(super) struct AgentAttentionResponse {
     pub(super) sessions: Vec<AgentAttentionSession>,
+    pub(super) inbox: AttentionInbox,
 }
 
 #[derive(Serialize)]
@@ -141,6 +143,12 @@ pub(super) struct AgentAttentionSession {
     pub(super) provider: String,
     pub(super) status: AgentStatus,
     pub(super) document_revision: u64,
+}
+
+#[derive(Deserialize)]
+pub(super) struct AgentTurnRequest {
+    pub(super) prompt: String,
+    pub(super) contract: TaskContractDraft,
 }
 
 #[derive(Deserialize)]
@@ -454,6 +462,12 @@ mod tests {
                 status: AgentStatus::WaitingApproval,
                 document_revision: 42,
             }],
+            inbox: AttentionInbox {
+                schema_version: hyper_term_protocol::ORCHESTRATION_SCHEMA_VERSION,
+                source_sequence: 42,
+                digest: "a".repeat(64),
+                items: Vec::new(),
+            },
         })
         .expect("serialize attention projection");
         assert_eq!(value["sessions"][0]["status"], "waiting_approval");

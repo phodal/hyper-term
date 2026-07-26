@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const native_sdk = @import("native_sdk");
+const agent_local_mcp = @import("agent_local_mcp.zig");
 const agent_projection = @import("agent_projection.zig");
 const agent_provider = @import("agent_provider.zig");
 const agent_remote_mcp = @import("agent_remote_mcp.zig");
@@ -26,6 +27,7 @@ const AgentTier2ResultsWire = agent_wire.Tier2Results;
 
 const AgentConfigChoiceView = desktop_model.AgentConfigChoiceView;
 const AgentConfigOptionView = desktop_model.AgentConfigOptionView;
+const AgentAttention = desktop_model.AgentAttention;
 const AgentGoalAction = desktop_model.AgentGoalAction;
 const AgentTier2ResultView = desktop_model.AgentTier2ResultView;
 const Model = desktop_model.Model;
@@ -77,8 +79,11 @@ pub const agent_goal_effect_key_base: u64 = 0x4854_5000;
 pub const agent_restart_effect_key_base: u64 = 0x4854_5100;
 pub const agent_attention_effect_key: u64 = 0x4854_5200;
 pub const agent_attention_poll_timer_key: u64 = 0x4854_5300;
+pub const agent_attention_ack_effect_key: u64 = 0x4854_5400;
 pub const agent_remote_mcp_status_effect_key_base: u64 = 0x4854_5900;
 pub const agent_remote_mcp_connect_effect_key_base: u64 = 0x4854_5a00;
+pub const agent_local_mcp_status_effect_key_base: u64 = 0x4854_5b00;
+pub const agent_local_mcp_launch_effect_key_base: u64 = 0x4854_5c00;
 
 fn remoteMcpCredentialFailureMessage(
     source: agent_remote_mcp.CredentialSource,
@@ -140,7 +145,7 @@ pub fn Router(comptime Effects: type) type {
         }
 
         pub fn requestAgentAttention(model: *Model, fx: *Effects) void {
-            if (!hasAgentSessions(model) or model.agent_attention_in_flight) return;
+            if (model.agent_base_url_len == 0 or model.agent_attention_in_flight) return;
             var storage: [agent_effect_url_capacity]u8 = undefined;
             const request_url = writeAgentAttentionUrl(model, &storage) orelse return;
             model.agent_attention_in_flight = true;
@@ -175,6 +180,35 @@ pub fn Router(comptime Effects: type) type {
             ) catch return;
             defer parsed.deinit();
             if (parsed.value.sessions.len > max_sessions) return;
+            if (parsed.value.inbox.schema_version != 1 or
+                parsed.value.inbox.digest.len != 64 or
+                parsed.value.inbox.items.len > 256) return;
+
+            model.agent_inbox_attention_kind = null;
+            model.agent_inbox_attention_revision = 0;
+            model.agent_inbox_attention_task_hash = 0;
+            model.agent_inbox_attention_title_len = 0;
+            model.agent_inbox_attention_summary_len = 0;
+            model.agent_inbox_attention_key_len = 0;
+            for (parsed.value.inbox.items) |item| {
+                if (item.acknowledged_at_ms != null) continue;
+                if (item.key.task_id.len == 0 or item.key.task_id.len > 64 or
+                    item.redacted_title.len > 128 or item.redacted_summary.len > 256) return;
+                const kind = parseInboxAttentionKind(item.key.reason) orelse return;
+                model.agent_inbox_attention_kind = kind;
+                model.agent_inbox_attention_revision = item.key.operation_revision;
+                model.agent_inbox_attention_task_hash = std.hash.Wyhash.hash(0, item.key.task_id);
+                @memcpy(model.agent_inbox_attention_title_storage[0..item.redacted_title.len], item.redacted_title);
+                model.agent_inbox_attention_title_len = item.redacted_title.len;
+                @memcpy(model.agent_inbox_attention_summary_storage[0..item.redacted_summary.len], item.redacted_summary);
+                model.agent_inbox_attention_summary_len = item.redacted_summary.len;
+                const encoded_key = std.json.Stringify.valueAlloc(std.heap.page_allocator, item.key, .{}) catch return;
+                defer std.heap.page_allocator.free(encoded_key);
+                if (encoded_key.len > model.agent_inbox_attention_key_storage.len) return;
+                @memcpy(model.agent_inbox_attention_key_storage[0..encoded_key.len], encoded_key);
+                model.agent_inbox_attention_key_len = encoded_key.len;
+                break;
+            }
 
             var seen: [256]bool = @splat(false);
             for (parsed.value.sessions) |incoming| {
@@ -196,13 +230,49 @@ pub fn Router(comptime Effects: type) type {
             }
         }
 
+        pub fn acknowledgeAgentAttention(model: *Model, fx: *Effects) void {
+            if (model.agent_inbox_attention_ack_in_flight or model.agent_inbox_attention_key_len == 0) return;
+            var storage: [agent_effect_url_capacity]u8 = undefined;
+            const request_url = writeAgentAttentionUrl(model, &storage) orelse return;
+            model.agent_inbox_attention_ack_in_flight = true;
+            fx.fetch(.{
+                .key = agent_attention_ack_effect_key,
+                .method = .POST,
+                .url = request_url,
+                .body = model.agent_inbox_attention_key_storage[0..model.agent_inbox_attention_key_len],
+                .timeout_ms = 4_000,
+                .on_response = Effects.responseMsg(.agent_attention_acknowledged),
+            });
+        }
+
+        pub fn applyAgentAttentionAcknowledged(model: *Model, response: native_sdk.EffectResponse, fx: *Effects) void {
+            if (response.key != agent_attention_ack_effect_key) return;
+            model.agent_inbox_attention_ack_in_flight = false;
+            if (response.outcome != .ok or response.status != 204 or response.truncated) return;
+            model.agent_inbox_attention_kind = null;
+            model.agent_inbox_attention_title_len = 0;
+            model.agent_inbox_attention_summary_len = 0;
+            model.agent_inbox_attention_key_len = 0;
+            requestAgentAttention(model, fx);
+        }
+
         fn scheduleAgentAttentionRefresh(model: *const Model, fx: *Effects) void {
-            if (!hasAgentSessions(model)) return;
+            if (model.agent_base_url_len == 0) return;
             fx.startTimer(.{
                 .key = agent_attention_poll_timer_key,
                 .interval_ms = 1_000,
                 .on_fire = Effects.timerMsg(.agent_attention_poll),
             });
+        }
+
+        fn parseInboxAttentionKind(value: []const u8) ?AgentAttention.Kind {
+            if (std.mem.eql(u8, value, "waiting_input")) return .waiting_input;
+            if (std.mem.eql(u8, value, "waiting_approval")) return .approval;
+            if (std.mem.eql(u8, value, "failed")) return .failed;
+            if (std.mem.eql(u8, value, "unknown_execution")) return .unknown_execution;
+            if (std.mem.eql(u8, value, "review_ready")) return .review_ready;
+            if (std.mem.eql(u8, value, "conflict")) return .conflict;
+            return null;
         }
 
         pub fn findSession(model: *Model, session_id: u8) ?*Session {
@@ -359,6 +429,19 @@ pub fn Router(comptime Effects: type) type {
             ) catch null;
         }
 
+        fn writeAgentLocalMcpUrl(model: *const Model, session_id: u8, storage: []u8) ?[]const u8 {
+            const base_url = model.agent_base_url_storage[0..model.agent_base_url_len];
+            const marker = "/?token=";
+            const marker_index = std.mem.indexOf(u8, base_url, marker) orelse return null;
+            const origin = base_url[0..marker_index];
+            const token = base_url[marker_index + marker.len ..];
+            return std.fmt.bufPrint(
+                storage,
+                "{s}/agent/session/mcp?token={s}&session_id={d}",
+                .{ origin, token, session_id },
+            ) catch null;
+        }
+
         fn writeAgentConfigUrl(model: *const Model, session_id: u8, storage: []u8) ?[]const u8 {
             const base_url = model.agent_base_url_storage[0..model.agent_base_url_len];
             const marker = "/?token=";
@@ -492,6 +575,7 @@ pub fn Router(comptime Effects: type) type {
                     requestAgentComposerFocus(model);
                     requestAgentSnapshot(model, session_id, fx);
                     requestAgentStream(model, session_id, fx);
+                    requestAgentLocalMcpStatus(model, session_id, fx);
                     requestAgentRemoteMcpStatus(model, session_id, fx);
                 } else {
                     setAgentError(model, agentStartFailureMessage(response));
@@ -524,11 +608,32 @@ pub fn Router(comptime Effects: type) type {
             const request_url = writeAgentTurnUrl(model, session_id, storage[0..]) orelse return;
             const pending = pendingAgentPrompt(model, session_id) orelse return;
             pending.set(prompt);
+            const request = .{
+                .prompt = prompt,
+                .contract = .{
+                    .intent = model.agent_task_intent.id(),
+                    .goal = prompt,
+                    .scope = &[_][]const u8{"workspace"},
+                    .constraints = &[_][]const u8{"permission broker required for every effect"},
+                    .definition_of_done = &[_][]const u8{"provider turn completed and evidence recorded"},
+                    .attachments = &[_]std.json.Value{},
+                    .requested_capabilities = &[_][]const u8{
+                        "shell",
+                        "sandbox.isolated_task",
+                        "mcp.tool",
+                        "mcp.remote.connect",
+                        "workspace.write",
+                    },
+                    .attention_policy = "normal",
+                },
+            };
+            const body = std.json.Stringify.valueAlloc(std.heap.page_allocator, request, .{}) catch return;
+            defer std.heap.page_allocator.free(body);
             fx.fetch(.{
                 .key = agent_turn_effect_key_base + session_id,
                 .method = .POST,
                 .url = request_url,
-                .body = prompt,
+                .body = body,
                 .timeout_ms = 12_000,
                 .on_response = Effects.responseMsg(.agent_turn_started),
             });
@@ -665,6 +770,9 @@ pub fn Router(comptime Effects: type) type {
                 .on_response = Effects.responseMsg(.agent_permission_decided),
             });
             model.agent_permission_in_flight_session_id = session.id;
+            if (model.agent_local_mcp.ownsPendingOperation(operation_id)) {
+                model.agent_local_mcp.permission_decision_in_flight = true;
+            }
             if (model.agent_remote_mcp.ownsPendingOperation(operation_id)) {
                 model.agent_remote_mcp.permission_decision_in_flight = true;
             }
@@ -674,16 +782,26 @@ pub fn Router(comptime Effects: type) type {
 
         pub fn applyAgentPermissionResponse(model: *Model, response: native_sdk.EffectResponse, fx: *Effects) void {
             const session_id = effectSessionId(response.key, agent_permission_effect_key_base) orelse return;
+            const local_mcp_decision = model.agent_local_mcp.session_id == session_id and
+                model.agent_local_mcp.permission_decision_in_flight;
             const remote_mcp_decision = model.agent_remote_mcp.session_id == session_id and
                 model.agent_remote_mcp.permission_decision_in_flight;
             const remote_credential_source = model.agent_remote_mcp.pendingCredentialSource();
             if (remote_mcp_decision) {
                 model.agent_remote_mcp.permission_decision_in_flight = false;
             }
+            if (local_mcp_decision) {
+                model.agent_local_mcp.permission_decision_in_flight = false;
+            }
             if (model.agent_permission_in_flight_session_id == session_id) {
                 model.agent_permission_in_flight_session_id = 0;
             }
             const accepted = response.outcome == .ok and response.status == 202 and !response.truncated;
+            const local_runtime_failure = local_mcp_decision and
+                response.outcome == .ok and !response.truncated and response.status != 202;
+            if (local_mcp_decision and (accepted or local_runtime_failure)) {
+                model.agent_local_mcp.clearPendingLaunch();
+            }
             const remote_runtime_failure = remote_mcp_decision and
                 response.outcome == .ok and !response.truncated and
                 remoteMcpCredentialFailureMessage(remote_credential_source, response.body) != null;
@@ -696,6 +814,15 @@ pub fn Router(comptime Effects: type) type {
                 );
             }
             if (session_id != model.active_session_id) return;
+            if (local_runtime_failure) {
+                model.agent_local_mcp.setError("Local MCP launch failed closed; review the host configuration and retry");
+                setAgentError(model, model.agent_local_mcp.errorMessage());
+                model.agent_rejection_in_flight_session_id = 0;
+                model.agent_turn_status = .running;
+                requestAgentSnapshot(model, session_id, fx);
+                scheduleAgentRefresh(session_id, fx);
+                return;
+            }
             if (remote_runtime_failure) {
                 setAgentError(model, model.agent_remote_mcp.errorMessage());
                 model.agent_rejection_in_flight_session_id = 0;
@@ -715,8 +842,117 @@ pub fn Router(comptime Effects: type) type {
             }
             model.agent_rejection_in_flight_session_id = 0;
             model.agent_turn_status = .running;
+            requestAgentLocalMcpStatus(model, session_id, fx);
             requestAgentRemoteMcpStatus(model, session_id, fx);
             requestAgentTier2Results(model, session_id, fx);
+            scheduleAgentRefresh(session_id, fx);
+        }
+
+        pub fn requestAgentLocalMcpStatus(model: *Model, session_id: u8, fx: *Effects) void {
+            const session = findSession(model, session_id) orelse return;
+            if (session.mode != .agent or session.agent_connection != .ready) return;
+            if (model.agent_local_mcp.session_id != session_id) {
+                model.agent_local_mcp.reset(session_id);
+            }
+            if (model.agent_local_mcp.status_in_flight or
+                model.agent_local_mcp.launch_request_in_flight) return;
+            var storage: [agent_effect_url_capacity + 32]u8 = undefined;
+            const request_url = writeAgentLocalMcpUrl(model, session_id, &storage) orelse return;
+            model.agent_local_mcp.status_in_flight = true;
+            for (model.agent_local_mcp.servers[0..model.agent_local_mcp.server_count]) |*server| {
+                server.launch_disabled = true;
+            }
+            fx.fetch(.{
+                .key = agent_local_mcp_status_effect_key_base + session_id,
+                .url = request_url,
+                .timeout_ms = 4_000,
+                .on_response = Effects.responseMsg(.agent_local_mcp_status_received),
+            });
+        }
+
+        pub fn applyAgentLocalMcpStatusResponse(model: *Model, response: native_sdk.EffectResponse) void {
+            const session_id = effectSessionId(response.key, agent_local_mcp_status_effect_key_base) orelse return;
+            if (model.agent_local_mcp.session_id == session_id) {
+                model.agent_local_mcp.status_in_flight = false;
+            }
+            if (session_id != model.active_session_id or
+                model.agent_local_mcp.session_id != session_id) return;
+            if (response.outcome != .ok or response.status != 200 or response.truncated) {
+                model.agent_local_mcp.loaded = true;
+                model.agent_local_mcp.setError("Local MCP inventory could not be refreshed");
+                return;
+            }
+            if (!agent_local_mcp.projectStatus(&model.agent_local_mcp, session_id, response.body)) {
+                model.agent_local_mcp.loaded = true;
+                model.agent_local_mcp.setError("Local MCP inventory was invalid");
+            }
+        }
+
+        pub fn requestAgentLocalMcpLaunch(model: *Model, index: u8, fx: *Effects) void {
+            const session = model.activeSession();
+            if (session.mode != .agent or session.agent_connection != .ready or
+                model.agent_local_mcp.session_id != session.id or
+                index >= model.agent_local_mcp.server_count) return;
+            const server_id = model.agent_local_mcp.servers[index].serverId();
+            var server_id_storage: [agent_local_mcp.max_server_id_bytes]u8 = undefined;
+            @memcpy(server_id_storage[0..server_id.len], server_id);
+            if (!model.agent_local_mcp.markLaunchPending(index)) return;
+            var url_storage: [agent_effect_url_capacity + 32]u8 = undefined;
+            const request_url = writeAgentLocalMcpUrl(model, session.id, &url_storage) orelse {
+                model.agent_local_mcp.clearPendingLaunch();
+                return;
+            };
+            var body_storage: [agent_local_mcp.max_server_id_bytes + 32]u8 = undefined;
+            const body = std.fmt.bufPrint(
+                &body_storage,
+                "{{\"server_id\":\"{s}\"}}",
+                .{server_id_storage[0..server_id.len]},
+            ) catch {
+                model.agent_local_mcp.clearPendingLaunch();
+                return;
+            };
+            fx.fetch(.{
+                .key = agent_local_mcp_launch_effect_key_base + session.id,
+                .method = .POST,
+                .url = request_url,
+                .body = body,
+                .timeout_ms = 4_000,
+                .on_response = Effects.responseMsg(.agent_local_mcp_launch_requested),
+            });
+        }
+
+        pub fn applyAgentLocalMcpLaunchResponse(model: *Model, response: native_sdk.EffectResponse, fx: *Effects) void {
+            const session_id = effectSessionId(response.key, agent_local_mcp_launch_effect_key_base) orelse return;
+            if (session_id != model.active_session_id or
+                model.agent_local_mcp.session_id != session_id) return;
+            model.agent_local_mcp.launch_request_in_flight = false;
+            if (response.outcome != .ok or response.status != 202 or response.truncated) {
+                model.agent_local_mcp.clearPendingLaunch();
+                model.agent_local_mcp.setError("Local MCP launch request was not accepted");
+                return;
+            }
+            const parsed = std.json.parseFromSlice(
+                agent_wire.LocalMcpOperationResponse,
+                std.heap.page_allocator,
+                response.body,
+                .{ .ignore_unknown_fields = true },
+            ) catch {
+                model.agent_local_mcp.clearPendingLaunch();
+                model.agent_local_mcp.setError("Local MCP launch response was invalid");
+                return;
+            };
+            defer parsed.deinit();
+            if (!std.mem.eql(u8, parsed.value.state, "waiting_human") or
+                !validOperationId(parsed.value.operation_id) or
+                parsed.value.operation_revision == 0 or
+                !model.agent_local_mcp.bindPendingOperation(parsed.value.operation_id))
+            {
+                model.agent_local_mcp.clearPendingLaunch();
+                model.agent_local_mcp.setError("Local MCP launch response was invalid");
+                return;
+            }
+            model.agent_local_mcp.clearError();
+            requestAgentSnapshot(model, session_id, fx);
             scheduleAgentRefresh(session_id, fx);
         }
 
@@ -952,6 +1188,7 @@ pub fn Router(comptime Effects: type) type {
             if (session.mode == .agent and session.agent_connection == .ready) {
                 requestAgentSnapshot(model, session.id, fx);
                 requestAgentStream(model, session.id, fx);
+                requestAgentLocalMcpStatus(model, session.id, fx);
                 requestAgentRemoteMcpStatus(model, session.id, fx);
             }
         }

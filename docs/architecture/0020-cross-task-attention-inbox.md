@@ -1,7 +1,8 @@
 # ADR 0020: Project attention as a cross-task inbox
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-07-25
+- Accepted: 2026-07-26
 - Depends on: [ADR 0011](0011-versioned-block-render-document.md),
   [ADR 0013](0013-native-sdk-default-product-shell.md), and
   [ADR 0017](0017-capability-scoped-daemon-control-planes.md)
@@ -9,10 +10,11 @@
 
 ## Context
 
-Attention is currently a per-session badge. The Native model carries one status
-and one acknowledgement per session slot, and the shell holds at most eight
-sessions. A user running three agents still polls three tabs to learn which one
-is blocked, which is the workaround the product exists to remove.
+Before this decision, attention was only a per-session badge. The Native model
+carried one status and one acknowledgement per session slot, and the shell held
+at most eight sessions. A user running three agents still had to poll three tabs
+to learn which one was blocked, which is the workaround the product exists to
+remove.
 
 `docs/research/ai-terminal-user-needs-2026-07.md` ranks "agents wait for input
 or approval without being noticed" as the highest-severity, highest-frequency
@@ -70,6 +72,18 @@ items or hide unhandled ones.
   receipts and logs.
 - Raising an item's severity is a policy change with user-visible consequences
   and belongs in review, not in a renderer.
+
+## Implementation evidence
+
+- `hyper_term_core::orchestration::OrchestrationProjector` derives the ordered,
+  digest-stable inbox and the focus-gated, aggregated notification plan from
+  journal events.
+- The daemon exposes the inbox and revision-bound acknowledgement over both the
+  desktop control protocol and the authenticated Agent Gateway.
+- The Native shell renders the project inbox independently of session slots and
+  derives bounded system-notification metadata from the same Rust projection.
+- `AttentionReason` is the orchestration reason vocabulary; it is intentionally
+  separate from the per-block `AttentionState` presentation field.
 
 ## Validation
 

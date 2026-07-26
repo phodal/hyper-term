@@ -5,6 +5,12 @@
 - Depends on: [ADR 0002](0002-runtime-authority-boundaries.md),
   [ADR 0009](0009-rust-acp-mcp-adapters.md), and
   [ADR 0014](0014-rust-owned-coding-agent-sandbox.md)
+
+> Product reconciliation (2026-07-25): the packaged desktop now accepts a
+> private `--local-mcp-config` catalog. Executables are absolute, non-symlink,
+> SHA-256 pinned, offline, workspace-scoped, and compiled into the existing
+> approval and execution-context path. Native exposes a bounded redacted
+> inventory and launch proposal panel; the WebView still cannot spawn them.
 - Refines: environment, credential, shell-startup, and MCP identity handling in
   [ADR 0009](0009-rust-acp-mcp-adapters.md) and
   [ADR 0014](0014-rust-owned-coding-agent-sandbox.md)

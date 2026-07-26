@@ -123,6 +123,9 @@ pub const agent_restart_effect_key_base = agent_effects.agent_restart_effect_key
 pub const deferred_webview_timer_id: u64 = 0x4854_5100;
 pub const agent_attention_effect_key = agent_effects.agent_attention_effect_key;
 pub const agent_attention_poll_timer_key = agent_effects.agent_attention_poll_timer_key;
+pub const agent_attention_ack_effect_key = agent_effects.agent_attention_ack_effect_key;
+pub const agent_local_mcp_status_effect_key_base = agent_effects.agent_local_mcp_status_effect_key_base;
+pub const agent_local_mcp_launch_effect_key_base = agent_effects.agent_local_mcp_launch_effect_key_base;
 pub const agent_remote_mcp_status_effect_key_base = agent_effects.agent_remote_mcp_status_effect_key_base;
 pub const agent_remote_mcp_connect_effect_key_base = agent_effects.agent_remote_mcp_connect_effect_key_base;
 pub const desktop_workspace_effect_key: u64 = 0x4854_5400;
@@ -186,6 +189,7 @@ pub const AgentProviderReadiness = desktop_model.AgentProviderReadiness;
 pub const AgentProviderContainment = desktop_model.AgentProviderContainment;
 pub const AgentConnection = desktop_model.AgentConnection;
 pub const AgentTurnStatus = desktop_model.AgentTurnStatus;
+pub const AgentTaskIntent = desktop_model.AgentTaskIntent;
 pub const AgentAttention = desktop_model.AgentAttention;
 pub const AgentGoalStatus = desktop_model.AgentGoalStatus;
 pub const AgentGoalAction = desktop_model.AgentGoalAction;
@@ -245,6 +249,8 @@ pub const Msg = union(enum) {
     agent_diagnostic_copied: native_sdk.EffectClipboardResult,
     review_agent_failure_approval,
     agent_attention_received: native_sdk.EffectResponse,
+    acknowledge_agent_attention,
+    agent_attention_acknowledged: native_sdk.EffectResponse,
     agent_attention_poll: native_sdk.EffectTimer,
     terminal_metadata_received: native_sdk.EffectResponse,
     terminal_metadata_poll: native_sdk.EffectTimer,
@@ -261,6 +267,7 @@ pub const Msg = union(enum) {
     agent_session_restarted: native_sdk.EffectResponse,
     agent_session_closed: native_sdk.EffectResponse,
     agent_composer_changed: canvas.TextInputEvent,
+    cycle_agent_task_intent,
     open_agent_search,
     close_agent_search,
     agent_search_changed: canvas.TextInputEvent,
@@ -286,6 +293,11 @@ pub const Msg = union(enum) {
     apply_agent_goal_action: AgentGoalAction,
     agent_goal_updated: native_sdk.EffectResponse,
     toggle_agent_execution_context,
+    toggle_agent_local_mcp,
+    refresh_agent_local_mcp,
+    launch_agent_local_mcp: u8,
+    agent_local_mcp_status_received: native_sdk.EffectResponse,
+    agent_local_mcp_launch_requested: native_sdk.EffectResponse,
     toggle_agent_remote_mcp,
     refresh_agent_remote_mcp,
     connect_agent_remote_mcp: u8,
@@ -314,7 +326,7 @@ pub const Msg = union(enum) {
     chrome_changed: native_sdk.WindowChrome,
 
     /// Platform callbacks dispatch these messages; markup never does.
-    pub const view_unbound = .{ "toggle_session_picker", "dismiss_session_picker", "select_session", "close_session", "close_active_session", "open_agent_search", "terminal_session_closed", "terminal_metadata_received", "terminal_metadata_poll", "desktop_workspace_persisted", "agent_providers_refreshed", "provider_login_command_copied", "agent_diagnostic_copied", "agent_attention_received", "agent_attention_poll", "agent_session_started", "agent_session_restarted", "agent_session_closed", "agent_turn_started", "agent_turn_cancelled", "agent_snapshot_received", "agent_stream_line", "agent_stream_closed", "agent_config_updated", "refresh_agent_remote_mcp", "connect_agent_remote_mcp", "agent_remote_mcp_status_received", "agent_remote_mcp_connect_requested", "agent_permission_decided", "agent_poll", "agent_tier2_results_received", "preview_agent_tier2_result", "agent_tier2_preview_received", "request_agent_tier2_review", "agent_tier2_review_requested", "discard_agent_tier2_result", "agent_tier2_result_discarded", "toggle_agent_goal", "toggle_agent_goal_menu", "dismiss_agent_goal_menu", "edit_agent_goal", "apply_agent_goal_action", "agent_goal_updated", "system_appearance", "chrome_changed" };
+    pub const view_unbound = .{ "toggle_session_picker", "dismiss_session_picker", "select_session", "close_session", "close_active_session", "open_agent_search", "terminal_session_closed", "terminal_metadata_received", "terminal_metadata_poll", "desktop_workspace_persisted", "agent_providers_refreshed", "provider_login_command_copied", "agent_diagnostic_copied", "agent_attention_received", "agent_attention_acknowledged", "agent_attention_poll", "agent_session_started", "agent_session_restarted", "agent_session_closed", "agent_turn_started", "agent_turn_cancelled", "agent_snapshot_received", "agent_stream_line", "agent_stream_closed", "agent_config_updated", "refresh_agent_local_mcp", "launch_agent_local_mcp", "agent_local_mcp_status_received", "agent_local_mcp_launch_requested", "refresh_agent_remote_mcp", "connect_agent_remote_mcp", "agent_remote_mcp_status_received", "agent_remote_mcp_connect_requested", "agent_permission_decided", "agent_poll", "agent_tier2_results_received", "preview_agent_tier2_result", "agent_tier2_preview_received", "request_agent_tier2_review", "agent_tier2_review_requested", "discard_agent_tier2_result", "agent_tier2_result_discarded", "toggle_agent_goal", "toggle_agent_goal_menu", "dismiss_agent_goal_menu", "edit_agent_goal", "apply_agent_goal_action", "agent_goal_updated", "system_appearance", "chrome_changed" };
 };
 
 // Debug watches compiled markup as a fragment instead of installing it as the
@@ -327,6 +339,8 @@ const AgentEffectRouter = agent_effects.Router(Effects);
 const hasAgentSessions = AgentEffectRouter.hasAgentSessions;
 const requestAgentAttention = AgentEffectRouter.requestAgentAttention;
 const applyAgentAttentionResponse = AgentEffectRouter.applyAgentAttentionResponse;
+const acknowledgeAgentAttention = AgentEffectRouter.acknowledgeAgentAttention;
+const applyAgentAttentionAcknowledged = AgentEffectRouter.applyAgentAttentionAcknowledged;
 const findSession = AgentEffectRouter.findSession;
 const acknowledgeSessionAttention = AgentEffectRouter.acknowledgeSessionAttention;
 const requestAgentStart = AgentEffectRouter.requestAgentStart;
@@ -360,6 +374,10 @@ const applyAgentSnapshotResponse = AgentEffectRouter.applyAgentSnapshotResponse;
 const applyAgentStreamLine = AgentEffectRouter.applyAgentStreamLine;
 const applyAgentStreamClosed = AgentEffectRouter.applyAgentStreamClosed;
 const requestAgentComposerFocus = AgentEffectRouter.requestAgentComposerFocus;
+const requestAgentLocalMcpStatus = AgentEffectRouter.requestAgentLocalMcpStatus;
+const applyAgentLocalMcpStatusResponse = AgentEffectRouter.applyAgentLocalMcpStatusResponse;
+const requestAgentLocalMcpLaunch = AgentEffectRouter.requestAgentLocalMcpLaunch;
+const applyAgentLocalMcpLaunchResponse = AgentEffectRouter.applyAgentLocalMcpLaunchResponse;
 const requestAgentRemoteMcpStatus = AgentEffectRouter.requestAgentRemoteMcpStatus;
 const applyAgentRemoteMcpStatusResponse = AgentEffectRouter.applyAgentRemoteMcpStatusResponse;
 const requestAgentRemoteMcpConnect = AgentEffectRouter.requestAgentRemoteMcpConnect;
@@ -402,6 +420,8 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
             }
         },
         .agent_attention_received => |response| applyAgentAttentionResponse(model, response, fx),
+        .acknowledge_agent_attention => acknowledgeAgentAttention(model, fx),
+        .agent_attention_acknowledged => |response| applyAgentAttentionAcknowledged(model, response, fx),
         .agent_attention_poll => |timer| {
             if (timer.outcome == .fired) requestAgentAttention(model, fx);
         },
@@ -445,6 +465,7 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
             model.agent_composer_focus_requested = false;
             model.agent_composer_buffer.apply(edit);
         },
+        .cycle_agent_task_intent => model.agent_task_intent = model.agent_task_intent.next(),
         .open_agent_search => {
             if (model.activeSession().mode == .agent) {
                 model.agent_search_open = true;
@@ -511,6 +532,18 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
                 model.agent_execution_context_expanded = !model.agent_execution_context_expanded;
             }
         },
+        .toggle_agent_local_mcp => {
+            if (model.hasAgentLocalMcp()) {
+                model.agent_local_mcp.panel_open = !model.agent_local_mcp.panel_open;
+            }
+        },
+        .refresh_agent_local_mcp => {
+            model.agent_local_mcp.clearError();
+            requestAgentLocalMcpStatus(model, model.active_session_id, fx);
+        },
+        .launch_agent_local_mcp => |index| requestAgentLocalMcpLaunch(model, index, fx),
+        .agent_local_mcp_status_received => |response| applyAgentLocalMcpStatusResponse(model, response),
+        .agent_local_mcp_launch_requested => |response| applyAgentLocalMcpLaunchResponse(model, response, fx),
         .toggle_agent_remote_mcp => {
             if (model.hasAgentRemoteMcp()) {
                 model.agent_remote_mcp.panel_open = !model.agent_remote_mcp.panel_open;
@@ -1741,7 +1774,7 @@ pub const DeferredWebViewApp = struct {
         }
         runtime.showNotification(.{
             .title = next.title(),
-            .subtitle = next.provider.label(),
+            .subtitle = if (next.provider) |provider| provider.label() else "Hyper Term task",
             .body = next.body(),
         }) catch |err| {
             std.log.warn("native Agent attention notification failed: {s}", .{@errorName(err)});

@@ -6,6 +6,7 @@ verify_hyperd=${1:-"$verify_repo_root/target/debug/hyperd"}
 verify_assets=${2:-"$verify_repo_root/dist/terminal"}
 verify_artifact_dir=${HYPER_TERM_TERMINAL_BROWSER_ARTIFACT_DIR:-"$verify_repo_root/.zig-cache/terminal-browser"}
 verify_token=0123456789abcdef0123456789abcdef
+verify_control_token=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 verify_session="hyper-term-terminal-$$"
 verify_root=$(mktemp -d "${TMPDIR:-/tmp}/hyper-term-terminal-browser.XXXXXX")
 verify_log="$verify_root/hyperd.log"
@@ -49,8 +50,10 @@ fi
 
 umask 077
 printf '%s' "$verify_token" > "$verify_root/token"
+printf '%s' "$verify_control_token" > "$verify_root/control-token"
 "$verify_hyperd" \
   --state-dir "$verify_root/state" \
+  --control-token-file "$verify_root/control-token" \
   --terminal-assets "$verify_assets" \
   --terminal-http 127.0.0.1:0 \
   --terminal-token-file "$verify_root/token" \

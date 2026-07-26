@@ -1,10 +1,12 @@
 # ADR 0022: Compile composer intent into an explicit task contract
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-07-25
+- Accepted: 2026-07-26
 - Depends on: [ADR 0007](0007-react-workbench-and-editors.md),
   [ADR 0011](0011-versioned-block-render-document.md), and
-  [ADR 0016](0016-operation-scoped-execution-contexts.md)
+  [ADR 0016](0016-operation-scoped-execution-contexts.md), and
+  [ADR 0021](0021-human-shell-in-the-operation-ledger.md)
 - Refines: the composer intent decision in
   [ADR 0007](0007-react-workbench-and-editors.md)
 
@@ -71,6 +73,21 @@ execution mode for an agent.
   advertise an authority the product cannot enforce.
 - Voice, when it arrives, produces or edits a Task Contract rather than text,
   which is the boundary ADR 0007 requires.
+
+## Implementation evidence
+
+- `hyper-term-protocol::orchestration` defines the versioned contract,
+  attachment, binding, disclosure, and intent vocabulary. Contract digests and
+  revisions are Rust-owned durable state.
+- The daemon resolves bounded attachment references, rejects traversal,
+  symlinks, stale digests, oversized inputs, and unreadable inputs, and binds
+  every proposed effect to the current contract revision.
+- The Agent Gateway records the exact provider payload digest, bytes, estimated
+  tokens, adapter protocol, and source ranges only after the provider accepts a
+  turn. Failure to persist that receipt cancels the turn.
+- Native and Workbench expose an explicit intent control. `Drive` is visibly
+  unavailable; prompt text cannot select an intent. Contract blocks have real
+  renderers in both hosts.
 
 ## Validation
 

@@ -56,6 +56,8 @@ pub(crate) fn compile_deno_task_sandbox(
         access: SandboxPathAccess::Write,
     }));
     let profile = SandboxProfile {
+        profile_id: hyper_term_protocol::SandboxProfileId::AgentWorkspace,
+        profile_revision: hyper_term_protocol::SANDBOX_PROFILE_REVISION,
         enforcement: SandboxEnforcement::Native,
         filesystem: SandboxFileSystemPolicy { rules },
         network: SandboxNetworkPolicy::Offline,
@@ -71,6 +73,7 @@ pub(crate) fn compile_deno_task_sandbox(
         },
         resources: SandboxResourceLimits::default(),
         lifetime: SandboxLifetime::OneTask,
+        additional_permissions: Default::default(),
     };
     NativeSandboxLauncher
         .compile(&SandboxCompileRequest {

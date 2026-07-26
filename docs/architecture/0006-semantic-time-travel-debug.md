@@ -5,6 +5,10 @@
 - Depends on: [ADR 0004](0004-versioned-agentic-ui-artifacts.md),
   [ADR 0005](0005-incremental-react-compilation.md)
 
+> Capability note (2026-07-25): Computer Use entries below are reserved event
+> and replay semantics for a future subsystem. They are not current capture or
+> replay capability.
+
 ## Context
 
 The product goal is not merely to retain shell history. A user debugging an AI-

@@ -195,6 +195,8 @@ mod tests {
     fn provider_context_separates_proxy_reference_from_materialized_credentials() {
         let workspace = PathBuf::from("/tmp/hyper-provider-context");
         let profile = SandboxProfile {
+            profile_id: hyper_term_protocol::SandboxProfileId::AgentWorkspace,
+            profile_revision: hyper_term_protocol::SANDBOX_PROFILE_REVISION,
             enforcement: SandboxEnforcement::Native,
             filesystem: SandboxFileSystemPolicy::default(),
             network: SandboxNetworkPolicy::Offline,
@@ -203,6 +205,7 @@ mod tests {
             process: SandboxProcessPolicy::default(),
             resources: SandboxResourceLimits::default(),
             lifetime: SandboxLifetime::OneTask,
+            additional_permissions: Default::default(),
         };
         let (resolved, receipt) = compile_agent_execution_context(
             Uuid::nil(),
@@ -231,6 +234,8 @@ mod tests {
     fn mcp_context_is_independent_and_contains_no_provider_credentials() {
         let workspace = PathBuf::from("/tmp/hyper-mcp-context");
         let profile = SandboxProfile {
+            profile_id: hyper_term_protocol::SandboxProfileId::AgentWorkspace,
+            profile_revision: hyper_term_protocol::SANDBOX_PROFILE_REVISION,
             enforcement: SandboxEnforcement::Native,
             filesystem: SandboxFileSystemPolicy::default(),
             network: SandboxNetworkPolicy::Offline,
@@ -239,6 +244,7 @@ mod tests {
             process: SandboxProcessPolicy::default(),
             resources: SandboxResourceLimits::default(),
             lifetime: SandboxLifetime::OneTask,
+            additional_permissions: Default::default(),
         };
         let (provider, _) = compile_agent_execution_context(
             Uuid::nil(),

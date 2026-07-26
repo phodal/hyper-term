@@ -202,7 +202,7 @@ impl AgentGatewayRuntime {
         })
     }
 
-    pub(super) fn attention(&self) -> Result<Vec<AgentAttentionSession>, SessionError> {
+    pub(super) fn attention(&self) -> Result<AgentAttentionResponse, SessionError> {
         let mut sessions = self
             .sessions
             .lock()
@@ -211,7 +211,7 @@ impl AgentGatewayRuntime {
             .map(|(session_id, session)| (*session_id, Arc::clone(session)))
             .collect::<Vec<_>>();
         sessions.sort_by_key(|(session_id, _)| *session_id);
-        sessions
+        let sessions = sessions
             .into_iter()
             .map(|(session_id, session)| {
                 let progress_status = session
@@ -233,7 +233,13 @@ impl AgentGatewayRuntime {
                     document_revision,
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>, _>>()?;
+        let inbox = self
+            .config
+            .daemon
+            .attention_inbox()
+            .map_err(|_| SessionError::Daemon)?;
+        Ok(AgentAttentionResponse { sessions, inbox })
     }
 
     pub(super) fn stream_status(&self, session_id: u16) -> Result<AgentStatus, SessionError> {

@@ -5,6 +5,14 @@
 - Depends on: [ADR 0002](0002-runtime-authority-boundaries.md),
   [ADR 0008](0008-license-scoped-warp-reuse.md), and
   [ADR 0009](0009-rust-acp-mcp-adapters.md)
+
+> Implementation reconciliation (2026-07-25): schema revision 1 now gives the
+> five built-in profiles stable wire identities, binds bounded
+> `AdditionalPermissions` into the canonical digest, expresses CPU, memory,
+> disk, process, open-file, output, and wall-time limits, and records extended
+> operation/lease/backend/network/resource execution evidence. Backends reject
+> additional authority or resource fields they cannot enforce. Computer Use is
+> still a planned consumer, not a shipped driver.
 - Refines: the local-process containment requirements in
   [ADR 0003](0003-brokered-deno-sidecar.md) and
   [ADR 0009](0009-rust-acp-mcp-adapters.md)

@@ -332,7 +332,7 @@ approval a screen-reader user cannot read is an approval they cannot give.
 
 From the architecture review: ADR 0017 cites wire protocol version 12 against
 `PROTOCOL_VERSION = 13`; ADR 0004 and 0011 cite Block schema version 2 against
-`BLOCK_SCHEMA_VERSION = 3`; ADR 0013's five Zig line-count claims are all stale;
+`BLOCK_SCHEMA_VERSION = 4`; ADR 0013's five Zig line-count claims are all stale;
 `AGENTS.md:12` still constrains `hyper-term-core` against Tauri, which the
 repository no longer contains.
 

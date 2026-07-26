@@ -4,6 +4,7 @@ const MIN_JOURNALED_AGENT_CHUNK_BYTES: usize = 128;
 
 #[derive(Clone)]
 pub(super) struct AgentTurnProjection {
+    contract: hyper_term_protocol::TaskContractBinding,
     turn_id: String,
     user_block_id: BlockId,
     user_message_id: Option<String>,
@@ -18,7 +19,13 @@ pub(super) struct AgentTurnProjection {
     plan_bytes: usize,
 }
 
-pub(super) fn run_turn(session: Arc<AgentSession>, daemon: DaemonState, prompt: String) {
+pub(super) fn run_turn(
+    session: Arc<AgentSession>,
+    daemon: DaemonState,
+    prompt: String,
+    contract: hyper_term_protocol::TaskContractBinding,
+    disclosure: hyper_term_protocol::ModelDisclosureReceipt,
+) {
     let turn_id = match session
         .client
         .start_turn(&session.thread_id, &prompt, START_TURN_TIMEOUT)
@@ -29,6 +36,18 @@ pub(super) fn run_turn(session: Arc<AgentSession>, daemon: DaemonState, prompt: 
             return;
         }
     };
+    if daemon
+        .record_model_disclosure(session.task_id, disclosure)
+        .is_err()
+    {
+        let _ = session.client.cancel_turn(&session.thread_id, &turn_id);
+        set_progress_failed(
+            &session,
+            "Agent turn disclosure receipt could not be recorded",
+        );
+        let _ = session.client.close();
+        return;
+    }
     let cancellation_requested = if let Ok(mut progress) = session.progress.lock() {
         progress.turn_id = Some(turn_id.clone());
         progress.status == AgentStatus::Cancelling
@@ -51,6 +70,7 @@ pub(super) fn run_turn(session: Arc<AgentSession>, daemon: DaemonState, prompt: 
         session,
         daemon,
         AgentTurnProjection {
+            contract,
             turn_id,
             user_block_id: BlockId::new(),
             user_message_id: None,
@@ -262,16 +282,19 @@ pub(super) fn continue_turn(
             AgentDriverEvent::EffectProposed { proposal, .. } => {
                 projection.agent_message_interrupted |= projection.agent_message_bytes > 0;
                 let (kind, risk) = operation_kind_and_risk(proposal.kind);
-                let operation = match daemon.propose_operation(
+                let operation = match daemon.propose_contract_operation(
                     session.task_id,
-                    kind,
-                    OperationAction::Opaque {
-                        kind: proposal.method.clone(),
-                        payload_digest: proposal.payload_sha256.clone(),
+                    crate::ContractOperationProposal {
+                        contract: projection.contract.clone(),
+                        kind,
+                        action: OperationAction::Opaque {
+                            kind: proposal.method.clone(),
+                            payload_digest: proposal.payload_sha256.clone(),
+                        },
+                        summary: proposal.summary.clone(),
+                        risk,
+                        required_capabilities: proposal.required_capabilities.clone(),
                     },
-                    proposal.summary.clone(),
-                    risk,
-                    proposal.required_capabilities.clone(),
                 ) {
                     Ok(operation) => operation,
                     Err(_) => {
@@ -375,15 +398,18 @@ pub(super) fn continue_turn(
                         .collect(),
                 };
                 let summary = format!("Agent terminal in Tier 2: {summary}");
-                let operation = match daemon.propose_operation(
+                let operation = match daemon.propose_contract_operation(
                     session.task_id,
-                    OperationKind::Shell,
-                    OperationAction::Shell {
-                        command: terminal_command,
+                    crate::ContractOperationProposal {
+                        contract: projection.contract.clone(),
+                        kind: OperationKind::Shell,
+                        action: OperationAction::Shell {
+                            command: terminal_command,
+                        },
+                        summary,
+                        risk: RiskClass::ExternalEffect,
+                        required_capabilities: vec!["shell".into(), "sandbox.isolated_task".into()],
                     },
-                    summary,
-                    RiskClass::ExternalEffect,
-                    vec!["shell".into(), "sandbox.isolated_task".into()],
                 ) {
                     Ok(operation) => operation,
                     Err(_) => {

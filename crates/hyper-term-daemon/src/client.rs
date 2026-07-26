@@ -7,10 +7,12 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, bounded};
 use hyper_term_protocol::{
-    ClientId, ControlRequest, ControlRequestEnvelope, ControlResponse, PROTOCOL_VERSION, RequestId,
-    WireError, WireFrame, read_frame, write_frame,
+    ClientId, ControlRequest, ControlRequestEnvelope, ControlResponse, DesktopControlToken,
+    PROTOCOL_VERSION, RequestId, WireError, WireFrame, read_frame, write_frame,
 };
 use thiserror::Error;
+
+use crate::DesktopControlCredential;
 
 const CLIENT_FRAME_CAPACITY: usize = 512;
 const CLIENT_PENDING_CAPACITY: usize = 512;
@@ -29,6 +31,22 @@ pub struct ControlClient {
 
 impl ControlClient {
     pub fn connect(path: impl AsRef<Path>, timeout: Duration) -> Result<Self, ControlClientError> {
+        Self::connect_inner(path.as_ref(), None, timeout)
+    }
+
+    pub fn connect_authenticated(
+        path: impl AsRef<Path>,
+        credential: &DesktopControlCredential,
+        timeout: Duration,
+    ) -> Result<Self, ControlClientError> {
+        Self::connect_inner(path.as_ref(), Some(credential), timeout)
+    }
+
+    fn connect_inner(
+        path: &Path,
+        credential: Option<&DesktopControlCredential>,
+        timeout: Duration,
+    ) -> Result<Self, ControlClientError> {
         if timeout.is_zero() {
             return Err(ControlClientError::InvalidTimeout);
         }
@@ -44,6 +62,10 @@ impl ControlClient {
                 request: ControlRequest::Hello {
                     client_id,
                     protocol_version: PROTOCOL_VERSION,
+                    credential: credential.map(|credential| {
+                        DesktopControlToken::parse(credential.expose_secret())
+                            .expect("daemon desktop credentials have a validated wire shape")
+                    }),
                 },
             }),
         )?;
@@ -217,8 +239,13 @@ mod tests {
         let directory = tempdir().unwrap();
         let socket = directory.path().join("hyperd.sock");
         let state = DaemonState::open(directory.path().join("state")).unwrap();
-        let _server = spawn_unix_server(&socket, state.clone()).unwrap();
-        let mut client = ControlClient::connect(&socket, Duration::from_secs(1)).unwrap();
+        let server = spawn_unix_server(&socket, state.clone()).unwrap();
+        let mut client = ControlClient::connect_authenticated(
+            &socket,
+            server.desktop_credential().unwrap(),
+            Duration::from_secs(1),
+        )
+        .unwrap();
 
         let direct_task_id = state
             .create_task("event immediately after handshake".into())
@@ -264,5 +291,33 @@ mod tests {
                 break;
             }
         }
+    }
+
+    #[test]
+    fn desktop_control_rejects_missing_and_incorrect_credentials() {
+        let directory = tempdir().unwrap();
+        let socket = directory.path().join("hyperd.sock");
+        let state = DaemonState::open(directory.path().join("state")).unwrap();
+        let server = spawn_unix_server(&socket, state).unwrap();
+
+        assert!(matches!(
+            ControlClient::connect(&socket, Duration::from_secs(1)),
+            Err(ControlClientError::HandshakeRejected(response))
+                if matches!(*response, ControlResponse::Error { ref code, .. } if code == "upgrade_required")
+        ));
+
+        let wrong = DesktopControlCredential::generate();
+        assert!(matches!(
+            ControlClient::connect_authenticated(&socket, &wrong, Duration::from_secs(1)),
+            Err(ControlClientError::HandshakeRejected(response))
+                if matches!(*response, ControlResponse::Error { ref code, .. } if code == "authentication_failed")
+        ));
+
+        ControlClient::connect_authenticated(
+            &socket,
+            server.desktop_credential().unwrap(),
+            Duration::from_secs(1),
+        )
+        .expect("launch credential authenticates the desktop connection");
     }
 }

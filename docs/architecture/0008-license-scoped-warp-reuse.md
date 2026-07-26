@@ -4,6 +4,9 @@
 - Date: 2026-07-18
 - Depends on: [ADR 0002](0002-runtime-authority-boundaries.md)
 
+<!-- adr-fact: provenance_policy_version=1 -->
+<!-- adr-fact: adr_checker_version=1 -->
+
 ## Context
 
 The local `/Users/phodal/ai/warp` checkout is a valuable, current Rust terminal

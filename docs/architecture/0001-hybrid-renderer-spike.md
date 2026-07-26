@@ -63,10 +63,11 @@ Tauri describes the Rust/frontend boundary as a trust boundary and recommends
 window-specific least privilege: [security model](https://v2.tauri.app/security/)
 and [capabilities](https://v2.tauri.app/security/capabilities/).
 
-## Exit gate for the renderer spike
+## Historical exit gate for a future native terminal replacement
 
-Before committing to a production renderer, measure the same workloads against
-xterm.js and a native adapter:
+This is no longer a release gate for the shipped xterm.js adapter. Before a
+future native terminal replacement is accepted, measure the same workloads
+against the current packaged surface:
 
 - p50/p95/p99 key-to-present latency;
 - 10 MiB and 100 MiB burst behavior with zero lost PTY bytes;

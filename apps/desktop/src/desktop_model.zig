@@ -7,6 +7,7 @@ const std = @import("std");
 const native_sdk = @import("native_sdk");
 const agent_capabilities = @import("agent_capabilities.zig");
 const agent_block_view = @import("agent_block_view.zig");
+const agent_local_mcp = @import("agent_local_mcp.zig");
 const agent_provider = @import("agent_provider.zig");
 const agent_remote_mcp = @import("agent_remote_mcp.zig");
 
@@ -46,6 +47,9 @@ pub const max_agent_task_id_bytes: usize = 36;
 pub const max_agent_correlation_id_bytes: usize = 36;
 pub const max_agent_build_version_bytes: usize = 32;
 pub const max_agent_source_commit_bytes: usize = 64;
+pub const max_agent_attention_title_bytes: usize = 128;
+pub const max_agent_attention_summary_bytes: usize = 256;
+pub const max_agent_attention_key_bytes: usize = 1024;
 pub const max_terminal_title_bytes: usize = 256;
 pub const max_terminal_cwd_bytes: usize = 512;
 pub const max_agent_goal_step_columns: usize = 42;
@@ -85,6 +89,35 @@ pub const AgentTurnStatus = enum {
     completed,
     waiting_approval,
     failed,
+};
+
+pub const AgentTaskIntent = enum {
+    ask,
+    run,
+    delegate,
+    drive,
+
+    pub fn id(intent: AgentTaskIntent) []const u8 {
+        return @tagName(intent);
+    }
+
+    pub fn label(intent: AgentTaskIntent) []const u8 {
+        return switch (intent) {
+            .ask => "Intent · Ask",
+            .run => "Intent · Run once",
+            .delegate => "Intent · Delegate",
+            .drive => "Intent · Drive unavailable",
+        };
+    }
+
+    pub fn next(intent: AgentTaskIntent) AgentTaskIntent {
+        return switch (intent) {
+            .ask => .run,
+            .run => .delegate,
+            .delegate => .drive,
+            .drive => .ask,
+        };
+    }
 };
 
 pub const AgentDiagnosticCopyState = enum {
@@ -140,12 +173,16 @@ pub const AgentFailureAuthority = enum {
 pub const AgentAttention = struct {
     kind: Kind,
     session_id: u8,
-    provider: AgentProvider,
+    provider: ?AgentProvider,
+    task_hash: u64,
     document_revision: u64,
     stream_sequence: u64,
 
     pub const Kind = enum {
         approval,
+        waiting_input,
+        unknown_execution,
+        conflict,
         review_ready,
         failed,
     };
@@ -153,6 +190,9 @@ pub const AgentAttention = struct {
     pub fn title(attention: AgentAttention) []const u8 {
         return switch (attention.kind) {
             .approval => "Agent needs approval",
+            .waiting_input => "Task needs input",
+            .unknown_execution => "Execution state unknown",
+            .conflict => "Task resource conflict",
             .review_ready => "Agent finished",
             .failed => "Agent needs attention",
         };
@@ -161,6 +201,9 @@ pub const AgentAttention = struct {
     pub fn body(attention: AgentAttention) []const u8 {
         return switch (attention.kind) {
             .approval => "Review the requested action in Hyper Term.",
+            .waiting_input => "Open Hyper Term and provide the requested input.",
+            .unknown_execution => "Review execution evidence before retrying.",
+            .conflict => "Resolve the competing workspace or resource lease.",
             .review_ready => "The result is ready to review in Hyper Term.",
             .failed => "Open Hyper Term to review the failed Agent turn.",
         };
@@ -523,6 +566,17 @@ pub const Model = struct {
     agent_provider_picker_open: bool = false,
     agent_provider_refresh_in_flight: bool = false,
     agent_attention_in_flight: bool = false,
+    agent_task_intent: AgentTaskIntent = .delegate,
+    agent_inbox_attention_kind: ?AgentAttention.Kind = null,
+    agent_inbox_attention_revision: u64 = 0,
+    agent_inbox_attention_task_hash: u64 = 0,
+    agent_inbox_attention_title_storage: [max_agent_attention_title_bytes]u8 = [_]u8{0} ** max_agent_attention_title_bytes,
+    agent_inbox_attention_title_len: usize = 0,
+    agent_inbox_attention_summary_storage: [max_agent_attention_summary_bytes]u8 = [_]u8{0} ** max_agent_attention_summary_bytes,
+    agent_inbox_attention_summary_len: usize = 0,
+    agent_inbox_attention_key_storage: [max_agent_attention_key_bytes]u8 = [_]u8{0} ** max_agent_attention_key_bytes,
+    agent_inbox_attention_key_len: usize = 0,
+    agent_inbox_attention_ack_in_flight: bool = false,
     terminal_metadata_in_flight: bool = false,
     selected_agent_provider: AgentProvider = .codex,
     available_agent_providers: u8 = 0,
@@ -577,6 +631,7 @@ pub const Model = struct {
     agent_execution_context_expanded: bool = false,
     agent_execution_context_summary_storage: [max_agent_context_summary_bytes]u8 = [_]u8{0} ** max_agent_context_summary_bytes,
     agent_execution_context_summary_len: usize = 0,
+    agent_local_mcp: agent_local_mcp.State = .{},
     agent_remote_mcp: agent_remote_mcp.State = .{},
     agent_document_revision: u64 = 0,
     agent_stream_sequence: u64 = 0,
@@ -646,6 +701,12 @@ pub const Model = struct {
         "desktop_workspace_in_flight_revision",
         "agentProviderUnavailable",
         "agent_attention_in_flight",
+        "agent_inbox_attention_kind",
+        "agent_inbox_attention_revision",
+        "agent_inbox_attention_task_hash",
+        "agent_inbox_attention_key_storage",
+        "agent_inbox_attention_key_len",
+        "agent_inbox_attention_ack_in_flight",
         "terminal_metadata_in_flight",
         "available_agent_providers",
         "authenticated_agent_providers",
@@ -700,6 +761,11 @@ pub const Model = struct {
         "agent_execution_context_session_id",
         "agent_execution_context_summary_storage",
         "agent_execution_context_summary_len",
+        "agent_local_mcp",
+        "agentLocalMcpServers",
+        "hasAgentLocalMcpError",
+        "agentLocalMcpError",
+        "agentLocalMcpRefreshDisabled",
         "agent_remote_mcp",
         "agentRemoteMcpServers",
         "hasAgentRemoteMcpError",
@@ -1145,7 +1211,8 @@ pub const Model = struct {
     }
 
     pub fn agentSubmitDisabled(model: *const Model) bool {
-        return model.agentComposerInputDisabled() or
+        return model.agent_task_intent == .drive or
+            model.agentComposerInputDisabled() or
             model.agent_turn_status == .running or
             model.agent_turn_status == .cancelling or
             model.agent_turn_status == .waiting_approval;
@@ -1166,6 +1233,10 @@ pub const Model = struct {
             .waiting_approval => "Needs approval",
             else => "",
         };
+    }
+
+    pub fn agentTaskIntentLabel(model: *const Model) []const u8 {
+        return model.agent_task_intent.label();
     }
 
     pub fn hasAgentContextUsage(model: *const Model) bool {
@@ -1190,6 +1261,34 @@ pub const Model = struct {
 
     pub fn agentBlocks(model: *const Model) []const AgentBlockView {
         return model.agent_blocks[0..model.agent_block_count];
+    }
+
+    pub fn hasAgentInboxAttention(model: *const Model) bool {
+        return model.agent_inbox_attention_kind != null and model.agent_inbox_attention_title_len > 0;
+    }
+
+    pub fn agentInboxAttentionTitle(model: *const Model) []const u8 {
+        return model.agent_inbox_attention_title_storage[0..model.agent_inbox_attention_title_len];
+    }
+
+    pub fn agentInboxAttentionSummary(model: *const Model) []const u8 {
+        return model.agent_inbox_attention_summary_storage[0..model.agent_inbox_attention_summary_len];
+    }
+
+    pub fn agentInboxAttentionKind(model: *const Model) []const u8 {
+        const kind = model.agent_inbox_attention_kind orelse return "";
+        return switch (kind) {
+            .approval => "approval",
+            .waiting_input => "input",
+            .unknown_execution => "unknown execution",
+            .conflict => "conflict",
+            .review_ready => "review ready",
+            .failed => "failed",
+        };
+    }
+
+    pub fn agentInboxAttentionAckDisabled(model: *const Model) bool {
+        return model.agent_inbox_attention_ack_in_flight or model.agent_inbox_attention_key_len == 0;
     }
 
     pub fn agentPlan(model: *const Model) ?*const AgentBlockView {
@@ -1318,6 +1417,40 @@ pub const Model = struct {
             (model.agent_remote_mcp.server_count > 0 or model.agent_remote_mcp.error_len > 0);
     }
 
+    pub fn hasAgentLocalMcp(model: *const Model) bool {
+        return model.activeSession().mode == .agent and
+            model.activeSession().agent_connection == .ready and
+            model.agent_local_mcp.session_id == model.active_session_id and
+            model.agent_local_mcp.loaded and
+            (model.agent_local_mcp.server_count > 0 or model.agent_local_mcp.error_len > 0);
+    }
+
+    pub fn agentLocalMcpSummary(model: *const Model, arena: std.mem.Allocator) []const u8 {
+        return model.agent_local_mcp.summary(arena);
+    }
+
+    pub fn agentLocalMcpPanelOpen(model: *const Model) bool {
+        return model.hasAgentLocalMcp() and model.agent_local_mcp.panel_open;
+    }
+
+    pub fn agentLocalMcpServers(model: *const Model) []const agent_local_mcp.ServerView {
+        return model.agent_local_mcp.visibleServers();
+    }
+
+    pub fn hasAgentLocalMcpError(model: *const Model) bool {
+        return model.agent_local_mcp.error_len > 0;
+    }
+
+    pub fn agentLocalMcpError(model: *const Model) []const u8 {
+        return model.agent_local_mcp.errorMessage();
+    }
+
+    pub fn agentLocalMcpRefreshDisabled(model: *const Model) bool {
+        return model.agent_local_mcp.status_in_flight or
+            model.agent_local_mcp.launch_request_in_flight or
+            model.agent_local_mcp.hasPendingLaunch();
+    }
+
     pub fn agentRemoteMcpSummary(model: *const Model, arena: std.mem.Allocator) []const u8 {
         return model.agent_remote_mcp.summary(arena);
     }
@@ -1351,6 +1484,7 @@ pub const Model = struct {
     pub fn hasAgentThreadActions(model: *const Model) bool {
         return model.hasAgentRestoredHistory() or
             model.hasAgentExecutionContext() or
+            model.hasAgentLocalMcp() or
             model.hasAgentRemoteMcp() or
             model.hasAgentArtifactStatus();
     }
@@ -1408,7 +1542,14 @@ pub const Model = struct {
 /// Ordinary terminals, stale projections, and non-terminal Agent states never
 /// produce a system notification.
 pub fn agentAttention(model: *const Model) ?AgentAttention {
-    var selected: ?AgentAttention = null;
+    var selected: ?AgentAttention = if (model.agent_inbox_attention_kind) |kind| .{
+        .kind = kind,
+        .session_id = 0,
+        .provider = null,
+        .task_hash = model.agent_inbox_attention_task_hash,
+        .document_revision = model.agent_inbox_attention_revision,
+        .stream_sequence = 0,
+    } else null;
     for (model.openSessions()) |session| {
         if (session.mode != .agent) continue;
         const status = if (session.id == model.active_session_id and
@@ -1422,6 +1563,7 @@ pub fn agentAttention(model: *const Model) ?AgentAttention {
             .kind = kind,
             .session_id = session.id,
             .provider = session.agent_provider,
+            .task_hash = 0,
             .document_revision = if (session.id == model.active_session_id and
                 model.agent_projection_session_id == session.id)
                 @max(session.agent_attention_revision, model.agent_document_revision)
@@ -1454,7 +1596,9 @@ fn attentionKind(status: AgentTurnStatus) ?AgentAttention.Kind {
 
 fn attentionPriority(kind: AgentAttention.Kind) u8 {
     return switch (kind) {
-        .approval => 3,
+        .conflict, .unknown_execution => 5,
+        .approval => 4,
+        .waiting_input => 3,
         .failed => 2,
         .review_ready => 1,
     };

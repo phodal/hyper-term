@@ -12,10 +12,11 @@ use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use hyper_term_core::{
     BlockProjector, CapabilityLeaseLedger, ExecutionAuthorizationError,
     ExecutionAuthorizationRequest, ExecutionContextInputs, JournalError, JsonlJournal,
-    OperationError, OperationRecord, OperationReducer, ProjectorError, SandboxError,
-    SandboxLaunchPlan, SandboxLauncher, SandboxLeaseError, SandboxLeaseExpectation, TerminalConfig,
-    TerminalError, TerminalEvent, TerminalReplay, TerminalSessionHandle, TerminalSubscription,
-    TerminalSupervisor, UserShellConfig, compile_authorized_execution_plan,
+    OperationError, OperationRecord, OperationReducer, OrchestrationError, OrchestrationProjector,
+    ProjectorError, SandboxError, SandboxLaunchPlan, SandboxLauncher, SandboxLeaseError,
+    SandboxLeaseExpectation, TerminalConfig, TerminalError, TerminalEvent, TerminalReplay,
+    TerminalSessionHandle, TerminalSubscription, TerminalSupervisor, UserShellConfig,
+    compile_authorized_execution_plan,
 };
 use hyper_term_protocol::{
     AcceptedGenUiArtifact, Actor, AgentExecutionContextReceiptSet, BlockDocument, BlockId,
@@ -26,11 +27,13 @@ use hyper_term_protocol::{
     LocalMcpToolCallReceipt, MessageRole, NewEvent, OperationAction, OperationCompletion,
     OperationId, OperationKind, OperationOutcome, OperationState, PROTOCOL_VERSION,
     PermissionDecision, RemoteMcpServerRuntimeReceipt, RemoteMcpToolCallReceipt, RequestId,
-    RiskClass, SandboxEnforcement, SandboxEnvironmentPolicy, SandboxFileSystemPolicy,
-    SandboxLeaseId, SandboxLifetime, SandboxNetworkPolicy, SandboxOutcome, SandboxPathAccess,
-    SandboxPathRule, SandboxProcessPolicy, SandboxReceipt, SandboxResourceLimits, TaskId,
-    TerminalDataFrame, TerminalId, TerminalInputFrame, TerminalSize, TerminalSnapshotFrame,
-    WireError, WireFrame, read_frame, write_frame,
+    RiskClass, SandboxBackendKind, SandboxEnforcement, SandboxEnvironmentPolicy,
+    SandboxExecutableIdentity, SandboxExecutionClass, SandboxFileSystemPolicy, SandboxLeaseId,
+    SandboxLifetime, SandboxNetworkPolicy, SandboxNetworkSummary, SandboxOutcome,
+    SandboxPathAccess, SandboxPathRule, SandboxProcessPolicy, SandboxReceipt,
+    SandboxResourceLimits, SandboxResourceSummary, TaskId, TerminalDataFrame, TerminalId,
+    TerminalInputFrame, TerminalSize, TerminalSnapshotFrame, WireError, WireFrame, read_frame,
+    write_frame,
 };
 use hyper_term_sandbox::{
     IsolatedTaskReceipt, IsolatedTaskRequest, IsolatedTaskTermination, IsolatedWorktreeError,
@@ -63,12 +66,16 @@ mod claude_credentials;
 mod client;
 mod copilot_credentials;
 mod credential_broker;
+mod daemon_error;
 mod daemon_isolated;
+mod daemon_orchestration;
 mod daemon_terminal;
 mod daemon_validation;
+mod desktop_control;
 mod editor_lsp;
 mod isolated_result_store;
 mod linux_secret_service;
+mod local_mcp_config;
 mod local_mcp_runtime;
 mod macos_keychain;
 #[cfg(unix)]
@@ -78,6 +85,7 @@ mod operation_execution_context;
 mod private_fs;
 mod remote_mcp_config;
 mod remote_mcp_runtime;
+mod shell_integration;
 #[cfg(unix)]
 mod state_root_lock;
 mod web_gateway;
@@ -124,7 +132,9 @@ pub use credential_broker::{
     CredentialBroker, CredentialBrokerError, HostEnvironmentSecretProvider,
     PrivateFileSecretProvider, ResolvedSecret, SecretProvider,
 };
+pub use desktop_control::{DesktopControlCredential, DesktopControlCredentialError};
 pub use linux_secret_service::{LinuxSecretServiceItem, LinuxSecretServiceSecretProvider};
+pub use local_mcp_config::{LocalMcpHostConfigError, load_local_mcp_host_config};
 pub use local_mcp_runtime::{
     LocalMcpRuntimeError, LocalMcpRuntimeManager, RegisteredLocalMcpServer,
 };
@@ -172,6 +182,16 @@ pub struct DaemonState {
     inner: Arc<DaemonInner>,
 }
 
+#[derive(Clone, Debug)]
+pub struct ContractOperationProposal {
+    pub contract: hyper_term_protocol::TaskContractBinding,
+    pub kind: OperationKind,
+    pub action: OperationAction,
+    pub summary: String,
+    pub risk: RiskClass,
+    pub required_capabilities: Vec<String>,
+}
+
 struct DaemonInner {
     instance_id: Uuid,
     #[cfg(unix)]
@@ -180,6 +200,7 @@ struct DaemonInner {
     terminals: TerminalSupervisor,
     terminal_contexts: Mutex<HashMap<TerminalId, TerminalContext>>,
     input_leases: Mutex<HashMap<TerminalId, InputLease>>,
+    shell_recorders: Mutex<HashMap<TerminalId, shell_integration::ShellRecorder>>,
     lease_generations: Mutex<HashMap<TerminalId, u64>>,
     cancelled_terminals: Mutex<HashSet<TerminalId>>,
     control_subscribers: Mutex<Vec<Sender<ControlResponse>>>,
@@ -212,6 +233,7 @@ impl Drop for DaemonInner {
 struct AuthorityState {
     journal: JsonlJournal,
     operations: OperationReducer,
+    orchestration: OrchestrationProjector,
     projectors: HashMap<TaskId, BlockProjector>,
 }
 
@@ -230,6 +252,7 @@ struct OperationTerminalContext {
 #[derive(Clone)]
 struct AuthorizedSandbox {
     lease_id: SandboxLeaseId,
+    approval_correlation: String,
     context_digest: ContextDigest,
     plan: SandboxLaunchPlan,
     scratch_directory: PathBuf,
@@ -243,9 +266,48 @@ struct PreparedSandbox {
 
 #[derive(Clone)]
 struct SandboxExecutionContext {
+    lease_id: SandboxLeaseId,
+    approval_correlation: String,
     compiled: CompiledSandboxProfile,
     started_at_ms: u64,
     scratch_directory: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+struct SandboxReceiptEvidence {
+    lease_id: SandboxLeaseId,
+    approval_correlation: String,
+    worktree_revision: Option<String>,
+    result_digests: Vec<String>,
+    cancelled: bool,
+    timed_out: bool,
+    supervision_lost: bool,
+}
+
+impl SandboxReceiptEvidence {
+    fn for_authorization(authorized: &AuthorizedSandbox) -> Self {
+        Self {
+            lease_id: authorized.lease_id,
+            approval_correlation: authorized.approval_correlation.clone(),
+            worktree_revision: None,
+            result_digests: Vec::new(),
+            cancelled: false,
+            timed_out: false,
+            supervision_lost: false,
+        }
+    }
+
+    fn for_execution(execution: &SandboxExecutionContext) -> Self {
+        Self {
+            lease_id: execution.lease_id,
+            approval_correlation: execution.approval_correlation.clone(),
+            worktree_revision: None,
+            result_digests: Vec::new(),
+            cancelled: false,
+            timed_out: false,
+            supervision_lost: false,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -276,6 +338,7 @@ impl DaemonState {
         create_private_directory(&isolated_acceptances_root)?;
         let journal = JsonlJournal::open(state_directory.join("events.jsonl"))?;
         let mut operations = OperationReducer::default();
+        let mut orchestration = OrchestrationProjector::default();
         let mut projectors = HashMap::new();
         let mut created_tasks = HashSet::new();
 
@@ -288,6 +351,7 @@ impl DaemonState {
                 return Err(DaemonError::JournalEventBeforeTask(event.task_id));
             }
             operations.apply(event)?;
+            orchestration.apply(event)?;
             projectors
                 .entry(event.task_id)
                 .or_insert_with(|| BlockProjector::new(event.task_id))
@@ -321,11 +385,13 @@ impl DaemonState {
                 authority: Mutex::new(AuthorityState {
                     journal,
                     operations,
+                    orchestration,
                     projectors,
                 }),
                 terminals: TerminalSupervisor::default(),
                 terminal_contexts: Mutex::new(HashMap::new()),
                 input_leases: Mutex::new(HashMap::new()),
+                shell_recorders: Mutex::new(HashMap::new()),
                 lease_generations: Mutex::new(HashMap::new()),
                 cancelled_terminals: Mutex::new(HashSet::new()),
                 control_subscribers: Mutex::new(Vec::new()),
@@ -351,6 +417,7 @@ impl DaemonState {
         };
         daemon.reconcile_interrupted_dispatches()?;
         daemon.reconcile_unrecoverable_sandbox_authorizations()?;
+        daemon.reconcile_orchestration_leases()?;
         Ok(daemon)
     }
 
@@ -920,6 +987,85 @@ impl DaemonState {
         risk: RiskClass,
         required_capabilities: Vec<String>,
     ) -> Result<OperationRecord, DaemonError> {
+        self.propose_operation_internal(
+            task_id,
+            None,
+            kind,
+            action,
+            summary,
+            risk,
+            required_capabilities,
+        )
+    }
+
+    pub fn propose_contract_operation(
+        &self,
+        task_id: TaskId,
+        proposal: ContractOperationProposal,
+    ) -> Result<OperationRecord, DaemonError> {
+        let ContractOperationProposal {
+            contract,
+            kind,
+            action,
+            summary,
+            risk,
+            required_capabilities,
+        } = proposal;
+        let current = self.require_current_contract_binding(task_id, &contract)?;
+        match current.draft.intent {
+            hyper_term_protocol::TaskIntent::Ask => {
+                return Err(DaemonError::AskContractCannotProposeOperation);
+            }
+            hyper_term_protocol::TaskIntent::Drive => {
+                return Err(DaemonError::DriveIntentUnavailable);
+            }
+            hyper_term_protocol::TaskIntent::Run => {
+                if !matches!(kind, OperationKind::Shell)
+                    || !matches!(action, OperationAction::Shell { .. })
+                {
+                    return Err(DaemonError::RunContractRequiresExactShellOperation);
+                }
+                let already_dispatched = lock(&self.inner.authority)?
+                    .operations
+                    .records()
+                    .any(|operation| operation.task_contract.as_ref() == Some(&contract));
+                if already_dispatched {
+                    return Err(DaemonError::RunContractAlreadyDispatched);
+                }
+            }
+            hyper_term_protocol::TaskIntent::Delegate => {}
+        }
+        if required_capabilities.iter().any(|capability| {
+            !current
+                .draft
+                .requested_capabilities
+                .iter()
+                .any(|allowed| allowed == capability)
+        }) {
+            return Err(DaemonError::TaskContractCapabilityWidening);
+        }
+        self.propose_operation_internal(
+            task_id,
+            Some(contract),
+            kind,
+            action,
+            summary,
+            risk,
+            required_capabilities,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn propose_operation_internal(
+        &self,
+        task_id: TaskId,
+        task_contract: Option<hyper_term_protocol::TaskContractBinding>,
+        kind: OperationKind,
+        action: OperationAction,
+        summary: String,
+        risk: RiskClass,
+        required_capabilities: Vec<String>,
+    ) -> Result<OperationRecord, DaemonError> {
         self.require_task(task_id)?;
         validate_action_kind(&kind, &action)?;
         let operation_id = OperationId::new();
@@ -931,6 +1077,7 @@ impl DaemonState {
             correlation_id: None,
             payload: DomainEvent::OperationProposed {
                 revision: 1,
+                task_contract,
                 kind,
                 action,
                 summary,
@@ -988,6 +1135,7 @@ impl DaemonState {
     ) -> Result<OperationRecord, DaemonError> {
         let record = self.operation(operation_id)?;
         validate_operation_scope(&record, task_id, expected_revision)?;
+        self.require_operation_contract(&record)?;
         if record.state != OperationState::WaitingHuman {
             return Err(DaemonError::OperationNotWaiting(record.state));
         }
@@ -1042,6 +1190,7 @@ impl DaemonState {
         let OperationAction::Shell { command } = &record.action else {
             return Err(DaemonError::UnsupportedTerminalAction);
         };
+        let approval_correlation = bound_approval_detail(record)?.detail_digest.to_string();
         let workspace = command
             .cwd
             .as_deref()
@@ -1110,6 +1259,14 @@ impl DaemonState {
             });
 
             let profile = hyper_term_protocol::SandboxProfile {
+                profile_id: if isolated_task {
+                    hyper_term_protocol::SandboxProfileId::AgentIsolatedRun
+                } else if record.risk == RiskClass::ReadOnly {
+                    hyper_term_protocol::SandboxProfileId::AgentReadOnly
+                } else {
+                    hyper_term_protocol::SandboxProfileId::AgentWorkspace
+                },
+                profile_revision: hyper_term_protocol::SANDBOX_PROFILE_REVISION,
                 enforcement: if isolated_task {
                     SandboxEnforcement::IsolatedTask
                 } else {
@@ -1129,11 +1286,13 @@ impl DaemonState {
                         wall_time_ms: Some(ISOLATED_TASK_WALL_TIME_MS),
                         max_processes: Some(ISOLATED_TASK_MAX_PROCESSES),
                         max_output_bytes: Some(ISOLATED_TASK_MAX_OUTPUT_BYTES),
+                        ..SandboxResourceLimits::default()
                     }
                 } else {
                     SandboxResourceLimits::default()
                 },
                 lifetime: SandboxLifetime::OneOperation,
+                additional_permissions: Default::default(),
             };
             let actor = Actor::System;
             let mut normalized_command = command.clone();
@@ -1180,6 +1339,7 @@ impl DaemonState {
             Ok(PreparedSandbox {
                 authorized: AuthorizedSandbox {
                     lease_id: lease.lease.lease_id,
+                    approval_correlation,
                     context_digest: lease.context_digest.clone(),
                     plan: authorization.sandbox,
                     scratch_directory: scratch_directory.clone(),
@@ -1260,6 +1420,7 @@ impl DaemonState {
     ) -> Result<OperationRecord, DaemonError> {
         let record = self.operation(operation_id)?;
         validate_operation_scope(&record, task_id, expected_revision)?;
+        self.require_operation_contract(&record)?;
         if !matches!(
             record.action,
             OperationAction::Opaque { .. }
@@ -1293,6 +1454,7 @@ impl DaemonState {
     ) -> Result<OperationRecord, DaemonError> {
         let record = self.operation(operation_id)?;
         validate_operation_scope(&record, task_id, expected_revision)?;
+        self.require_operation_contract(&record)?;
         if !matches!(
             record.action,
             OperationAction::Opaque { .. }
@@ -1592,6 +1754,7 @@ mod unix_server;
 pub use unix_server::{
     UnixServerHandle, run_unix_server, spawn_agent_capability_server,
     spawn_agent_capability_server_with_policy, spawn_unix_server,
+    spawn_unix_server_with_credential,
 };
 
 #[derive(Debug, Error)]
@@ -1604,6 +1767,8 @@ pub enum DaemonError {
     Operation(#[from] OperationError),
     #[error(transparent)]
     Projector(#[from] ProjectorError),
+    #[error(transparent)]
+    Orchestration(#[from] OrchestrationError),
     #[error(transparent)]
     Terminal(#[from] TerminalError),
     #[error(transparent)]
@@ -1761,6 +1926,48 @@ pub enum DaemonError {
     SandboxAuthorizationMissing(OperationId),
     #[error("operation {0} already has a live sandbox authorization")]
     SandboxAuthorizationAlreadyExists(OperationId),
+    #[error("task contract is empty or exceeds a bounded field limit")]
+    InvalidTaskContract,
+    #[error("task {0} has no Task Contract")]
+    TaskContractMissing(TaskId),
+    #[error("stale Task Contract revision: expected {expected}, got {actual:?}")]
+    StaleTaskContractRevision { expected: u64, actual: Option<u64> },
+    #[error("Task Contract binding no longer matches the current revision")]
+    StaleTaskContractBinding,
+    #[error("Ask Task Contracts cannot produce operation proposals")]
+    AskContractCannotProposeOperation,
+    #[error("Drive intent is unavailable until a governed Computer Use driver exists")]
+    DriveIntentUnavailable,
+    #[error("Run Task Contracts require exactly one typed shell operation")]
+    RunContractRequiresExactShellOperation,
+    #[error("this Run Task Contract revision already dispatched its one operation")]
+    RunContractAlreadyDispatched,
+    #[error("operation capabilities exceed the Task Contract ceiling")]
+    TaskContractCapabilityWidening,
+    #[error("attachment path is relative, traversing, symbolic, or not a regular file")]
+    UnsafeAttachmentPath,
+    #[error("attachment contains {0} bytes and exceeds the 1 MiB bound")]
+    AttachmentTooLarge(u64),
+    #[error("attachment content no longer matches its reviewed digest")]
+    AttachmentDigestMismatch,
+    #[error("attachment reference is invalid or unavailable")]
+    InvalidAttachmentReference,
+    #[error("model disclosure receipt is not digest-bound and redacted")]
+    InvalidModelDisclosure,
+    #[error("attention item is stale or no longer actionable")]
+    StaleAttentionItem,
+    #[error("stale task revision: expected {expected}, got {actual}")]
+    StaleTaskRevision { expected: u64, actual: u64 },
+    #[error("resource lease is empty, expired, or exceeds the one-hour bound")]
+    InvalidResourceLease,
+    #[error("resource is already held by task {holder_task_id}")]
+    ResourceConflict { holder_task_id: TaskId },
+    #[error("task may not depend on itself")]
+    InvalidTaskDependency,
+    #[error("ledger query exceeds an authority-side bound")]
+    InvalidLedgerQuery,
+    #[error("safe replay proposal exceeds its precondition bound")]
+    InvalidReplayProposal,
     #[error("system clock is before the Unix epoch")]
     ClockBeforeUnixEpoch,
     #[error("system clock is outside the supported millisecond range")]
@@ -1789,88 +1996,4 @@ pub enum DaemonError {
     LimaRunner(#[from] LimaRunnerError),
     #[error("workspace acceptance failed: {0}")]
     WorkspaceApply(String),
-}
-
-impl DaemonError {
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::TaskNotFound(_) => "task_not_found",
-            Self::OperationNotFound(_) => "operation_not_found",
-            Self::OperationTaskMismatch { .. } => "operation_task_mismatch",
-            Self::StaleOperationRevision { .. } => "stale_operation_revision",
-            Self::OperationNotWaiting(_) => "operation_not_waiting",
-            Self::OperationNotAuthorized(_) => "operation_not_authorized",
-            Self::OperationNotDispatching(_) => "operation_not_dispatching",
-            Self::ActionKindMismatch
-            | Self::InvalidMcpServerLaunch
-            | Self::InvalidLocalMcpToolCall
-            | Self::InvalidRemoteMcpConnect
-            | Self::InvalidRemoteMcpToolCall
-            | Self::UnsupportedTerminalAction
-            | Self::GenericDispatchRequiresOpaqueAction
-            | Self::ArtifactAcceptanceRequiresGenUiCompile => "unsupported_action",
-            Self::ArtifactNotActive(_) => "artifact_not_active",
-            Self::ArtifactNotInHistory(_) => "artifact_not_in_history",
-            Self::ArtifactBaseNotCurrent { .. } => "artifact_base_not_current",
-            Self::ArtifactStore(_) => "artifact_error",
-            Self::SandboxWorkingDirectoryRequired
-            | Self::InvalidSandboxWorkingDirectory { .. }
-            | Self::WorkspaceInsideDaemonState => "invalid_sandbox_workspace",
-            Self::SandboxAuthorizationMissing(_)
-            | Self::SandboxAuthorizationAlreadyExists(_)
-            | Self::UnenforcedSandboxBackend
-            | Self::IsolatedTaskCapabilityRequired
-            | Self::IsolatedRunnerPolicyMismatch
-            | Self::IsolatedTaskRequiresVmDispatch
-            | Self::IsolatedResultAlreadyExists(_)
-            | Self::IsolatedResultMissing(_)
-            | Self::IsolatedResultHasPendingAcceptance(_)
-            | Self::InvalidIsolatedResultStore
-            | Self::InvalidIsolatedResultPath
-            | Self::IsolatedResultDigestMismatch
-            | Self::UnsupportedIsolatedAcceptance
-            | Self::IsolatedAcceptanceMissing(_)
-            | Self::IsolatedAcceptanceAlreadyExists(_)
-            | Self::InvalidIsolatedAcceptanceStore
-            | Self::IsolatedAcceptanceMismatch
-            | Self::IsolatedWorktree(_)
-            | Self::LimaRunner(_)
-            | Self::WorkspaceApply(_)
-            | Self::Sandbox(_)
-            | Self::SandboxLease(_) => "sandbox_error",
-            Self::InvalidBoundedText { .. }
-            | Self::InvalidResultDigest
-            | Self::InconsistentOperationOutcome
-            | Self::InvalidBrokeredMcpDigest
-            | Self::BrokeredMcpArgumentsTooLarge(_)
-            | Self::BrokeredMcpBindingMismatch
-            | Self::BrokeredMcpReplayMismatch
-            | Self::InvalidAgentCapabilityPolicy
-            | Self::AgentCapabilityBindingMismatch
-            | Self::AgentCapabilityStatePoisoned
-            | Self::InvalidLocalMcpRuntimeReceipt
-            | Self::InvalidLocalMcpToolCallReceipt
-            | Self::LocalMcpRuntimeNotRecorded
-            | Self::InvalidRemoteMcpRuntimeReceipt
-            | Self::InvalidRemoteMcpToolCallReceipt
-            | Self::RemoteMcpRuntimeNotRecorded
-            | Self::UnsafeOperationEnvironment(_)
-            | Self::EmptyMessage
-            | Self::MessageTooLarge(_)
-            | Self::ExternalMessageIdTooLarge
-            | Self::InvalidAgentProjection(_) => "invalid_request",
-            Self::InputLeaseHeld(_) => "input_lease_held",
-            Self::InputLeaseMissing(_) | Self::InputLeaseMismatch(_) => "input_lease_mismatch",
-            Self::ClientIdentityMismatch => "client_identity_mismatch",
-            Self::HelloRequired | Self::DuplicateHello => "protocol_error",
-            Self::UnsafeSocketPath(_) | Self::SocketInUse(_) => "socket_error",
-            _ => "daemon_error",
-        }
-    }
-}
-
-impl From<ArtifactStoreError> for DaemonError {
-    fn from(error: ArtifactStoreError) -> Self {
-        Self::ArtifactStore(error.to_string())
-    }
 }

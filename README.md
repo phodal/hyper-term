@@ -144,6 +144,38 @@ review, press Return, then choose **Refresh** to let Rust re-check readiness.
 Run `cargo run -p hyper-term-daemon --bin hyper-term-desktop -- --help` to see
 provider-path options.
 
+### Configure reviewed local MCP servers
+
+Local stdio MCP servers are opt-in host configuration. Pass a private `0600`
+JSON file with `--local-mcp-config`. Rust rejects symlinks, relative executable
+paths, digest drift, duplicate IDs, working directories outside the selected
+workspace, and unknown fields. The initial product profile is offline and is
+either `read_only` (default) or `workspace`; every launch and tool call still
+passes through the existing approval and receipt path. In an Agent tab, the
+**Local MCP** panel shows only redacted Rust-owned inventory/runtime status and
+lets the user propose a launch; the normal approval card remains the only way
+to authorize it.
+
+```json
+{
+  "version": 1,
+  "servers": [
+    {
+      "server_id": "docs",
+      "executable": "/absolute/path/to/docs-mcp",
+      "executable_sha256": "replace-with-64-lowercase-hex-characters",
+      "arguments": ["--stdio"],
+      "profile": "read_only",
+      "allow_child_processes": false
+    }
+  ]
+}
+```
+
+The file contains identities and arguments, not secret values. Use
+`shasum -a 256 /absolute/path/to/docs-mcp` to obtain the pinned executable
+digest, then run `chmod 600 /absolute/path/to/local-mcp.json`.
+
 ### Configure reviewed remote MCP servers
 
 Remote Streamable HTTP MCP is an explicit host feature. Pass a private `0600`

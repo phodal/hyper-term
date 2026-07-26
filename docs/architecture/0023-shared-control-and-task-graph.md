@@ -1,7 +1,8 @@
 # ADR 0023: Separate shared-control verbs and own the task graph
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-07-25
+- Accepted: 2026-07-26
 - Depends on: [ADR 0014](0014-rust-owned-coding-agent-sandbox.md),
   [ADR 0016](0016-operation-scoped-execution-contexts.md), and
   [ADR 0020](0020-cross-task-attention-inbox.md)
@@ -33,7 +34,8 @@ collapsed into cancellation.
 - `Steer` queues a direction and delivers it at the next safe turn boundary. It
   does not interrupt an operation in flight.
 - `Pause` stops scheduling new work after the current operation completes. The
-  task stays alive and holds its leases.
+  task stays alive and retains leases only until their explicit bounded expiry;
+  pause never turns a lease into an indefinite lock.
 - `Interrupt` signals the active operation's process group only.
 - `Take over` revokes the agent's `InputLease` and grants the surface to the
   human. The agent cannot reacquire it without a new lease.
@@ -78,6 +80,20 @@ brokered grant, per ADR 0014.
 - Multi-task budgets — model, tool, process, wall time — become meaningful
   because a task, not a tab, owns them.
 
+## Implementation evidence
+
+- The event-sourced task graph projects parentage, owner, permissions, budgets,
+  bounded progress evidence, dependencies, leases, process identities,
+  blocking reason, and control state.
+- The daemon implements all six typed control requests. Interrupt signals only
+  task terminals, take-over revokes their input leases, and abort closes task
+  terminals and releases leases; opaque in-flight effects fail to
+  `UnknownExecution`.
+- Resource leases use compare-and-set task revisions, bounded TTLs, explicit
+  release events, and conflict attention. Startup expires stale leases and
+  conservatively reconciles surviving unverified process identities to
+  `UnknownExecution`.
+
 ## Validation
 
 - Each verb has a fixture proving it does exactly its own job: `Pause` does not
@@ -87,7 +103,7 @@ brokered grant, per ADR 0014.
   `UnknownExecution`, never a silent replay or a false `Failed`.
 - `Take over` revokes the agent lease atomically; the agent cannot write the
   surface afterwards.
-- Two tasks claiming one worktree produce a `Conflict` item naming both, and
-  neither proceeds.
+- Two tasks claiming one worktree produce a `Conflict` item naming both; the
+  existing holder retains its lease and the second claimant does not proceed.
 - Daemon restart reconciles orphaned process groups and releases stale leases;
   a leaked lease blocks new claims rather than being silently reused.

@@ -1,19 +1,72 @@
+use std::fmt;
 use std::io::{Read, Write};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use thiserror::Error;
 
 use crate::{
-    AcceptedGenUiArtifact, ApprovalDetailDigest, BlockDocument, BlockPatch, ClientId,
-    EventEnvelope, GenUiArtifactCandidate, InputLeaseId, OperationAction, OperationCompletion,
-    OperationId, OperationKind, OperationState, PROTOCOL_VERSION, PermissionDecision, RequestId,
-    RiskClass, TaskId, TerminalId, TerminalSize,
+    AcceptedGenUiArtifact, ApprovalDetailDigest, AttentionInbox, AttentionKey, BlockDocument,
+    BlockPatch, ClientId, EventEnvelope, EvidenceBundle, GenUiArtifactCandidate, InputLeaseId,
+    LedgerEntry, LedgerReadModel, LedgerSearchQuery, LedgerViewKind, ModelDisclosureReceipt,
+    OperationAction, OperationCompletion, OperationId, OperationKind, OperationState,
+    PROTOCOL_VERSION, PermissionDecision, ReplayPrecondition, ReplayProposal, RequestId,
+    ResourceKey, ResourceLease, ResourceLeaseId, RiskClass, TaskContract, TaskContractBinding,
+    TaskContractDraft, TaskControlCommand, TaskControlResult, TaskGraph, TaskId, TerminalId,
+    TerminalSize,
 };
 
 const MAGIC: [u8; 4] = *b"HTRM";
 const HEADER_LEN: usize = 12;
 pub const MAX_CONTROL_FRAME_BYTES: usize = 3 * 1024 * 1024;
 pub const MAX_TERMINAL_FRAME_BYTES: usize = 256 * 1024;
+
+/// Redacted wire representation of the launch-scoped desktop credential.
+/// Keeping the secret out of derived `Debug` output prevents a rejected Hello
+/// from leaking the token through diagnostics.
+#[derive(Clone, Eq, PartialEq)]
+pub struct DesktopControlToken(String);
+
+impl DesktopControlToken {
+    pub fn parse(value: impl Into<String>) -> Result<Self, &'static str> {
+        let value = value.into();
+        if value.len() != 64
+            || !value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err("desktop control token must be 64 lowercase hexadecimal bytes");
+        }
+        Ok(Self(value))
+    }
+
+    pub fn expose_secret(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for DesktopControlToken {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("DesktopControlToken([redacted])")
+    }
+}
+
+impl Serialize for DesktopControlToken {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for DesktopControlToken {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Self::parse(String::deserialize(deserializer)?).map_err(de::Error::custom)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -50,12 +103,75 @@ pub enum ControlRequest {
     Hello {
         client_id: ClientId,
         protocol_version: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        credential: Option<DesktopControlToken>,
     },
     CreateTask {
         title: String,
     },
+    RecordTaskContract {
+        task_id: TaskId,
+        expected_revision: Option<u64>,
+        draft: TaskContractDraft,
+    },
+    GetTaskContract {
+        task_id: TaskId,
+    },
+    RecordModelDisclosure {
+        task_id: TaskId,
+        receipt: ModelDisclosureReceipt,
+    },
+    GetAttentionInbox,
+    AcknowledgeAttention {
+        key: AttentionKey,
+        acknowledged_at_ms: u64,
+    },
+    ControlTask {
+        command: TaskControlCommand,
+    },
+    AcquireResourceLease {
+        task_id: TaskId,
+        expected_task_revision: u64,
+        resource: ResourceKey,
+        ttl_ms: u64,
+        now_ms: u64,
+    },
+    ReleaseResourceLease {
+        task_id: TaskId,
+        lease_id: ResourceLeaseId,
+        reason: String,
+    },
+    DeclareTaskDependency {
+        task_id: TaskId,
+        dependency_task_id: TaskId,
+    },
+    GetTaskGraph,
+    GetLedgerReadModel {
+        view: LedgerViewKind,
+    },
+    SearchLedger {
+        query: LedgerSearchQuery,
+    },
+    ExportEvidenceBundle {
+        task_id: TaskId,
+    },
+    ProposeSafeReplay {
+        task_id: TaskId,
+        operation_id: OperationId,
+        review_only: bool,
+        preconditions: Vec<ReplayPrecondition>,
+    },
     ProposeOperation {
         task_id: TaskId,
+        kind: OperationKind,
+        action: OperationAction,
+        summary: String,
+        risk: RiskClass,
+        required_capabilities: Vec<String>,
+    },
+    ProposeContractOperation {
+        task_id: TaskId,
+        contract: TaskContractBinding,
         kind: OperationKind,
         action: OperationAction,
         summary: String,
@@ -93,6 +209,11 @@ pub enum ControlRequest {
         size: TerminalSize,
     },
     OpenUserShell {
+        cwd: Option<std::path::PathBuf>,
+        size: TerminalSize,
+    },
+    OpenRecordedUserShell {
+        task_id: TaskId,
         cwd: Option<std::path::PathBuf>,
         size: TerminalSize,
     },
@@ -136,6 +257,36 @@ pub enum ControlResponse {
     },
     TaskCreated {
         task_id: TaskId,
+    },
+    TaskContractRecorded {
+        contract: TaskContract,
+    },
+    TaskContractSnapshot {
+        contract: Option<TaskContract>,
+    },
+    AttentionInbox {
+        inbox: AttentionInbox,
+    },
+    TaskControlled {
+        result: TaskControlResult,
+    },
+    ResourceLeaseGranted {
+        lease: ResourceLease,
+    },
+    TaskGraph {
+        graph: TaskGraph,
+    },
+    LedgerReadModel {
+        model: LedgerReadModel,
+    },
+    LedgerSearchResults {
+        entries: Vec<LedgerEntry>,
+    },
+    EvidenceBundle {
+        bundle: EvidenceBundle,
+    },
+    ReplayProposed {
+        proposal: ReplayProposal,
     },
     OperationUpdated {
         operation_id: OperationId,
@@ -445,6 +596,23 @@ mod tests {
         write_frame(&mut bytes, &original).expect("encode");
         let decoded = read_frame(bytes.as_slice()).expect("decode");
         assert_eq!(decoded, original);
+    }
+
+    #[test]
+    fn desktop_hello_carries_an_optional_launch_credential() {
+        let request = ControlRequest::Hello {
+            client_id: ClientId::new(),
+            protocol_version: PROTOCOL_VERSION,
+            credential: Some(DesktopControlToken::parse("a".repeat(64)).unwrap()),
+        };
+        let value = serde_json::to_value(request).expect("serialize hello");
+        assert_eq!(value["type"], "hello");
+        assert_eq!(value["protocol_version"], PROTOCOL_VERSION);
+        assert_eq!(value["credential"], "a".repeat(64));
+        assert_eq!(
+            format!("{:?}", DesktopControlToken::parse("a".repeat(64)).unwrap()),
+            "DesktopControlToken([redacted])"
+        );
     }
 
     #[test]

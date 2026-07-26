@@ -3,8 +3,9 @@ use std::path::{Component, Path, PathBuf};
 
 use hyper_term_protocol::{
     ActionDigest, Actor, CompiledSandboxProfile, ContextDigest, ExecutionCapabilityLease,
-    OperationId, SandboxBackendKind, SandboxLeaseId, SandboxPathAccess, SandboxPathRule,
-    SandboxProfile, SandboxProfileDigest, TerminalCommand,
+    OperationId, SANDBOX_PROFILE_REVISION, SandboxBackendKind, SandboxEnforcement, SandboxLeaseId,
+    SandboxNetworkGrant, SandboxNetworkPolicy, SandboxPathAccess, SandboxPathRule, SandboxProfile,
+    SandboxProfileDigest, SandboxProfileId, TerminalCommand,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -60,8 +61,48 @@ impl SandboxLauncher for TestOnlyUnenforcedSandboxLauncher {
 pub fn canonicalize_sandbox_profile(
     profile: &SandboxProfile,
 ) -> Result<SandboxProfile, SandboxError> {
+    const MAX_ADDITIONAL_FILESYSTEM_GRANTS: usize = 64;
+    const MAX_ADDITIONAL_NETWORK_GRANTS: usize = 64;
+    const MAX_ADDITIONAL_SECRET_GRANTS: usize = 32;
+
+    if profile.profile_revision != SANDBOX_PROFILE_REVISION {
+        return Err(SandboxError::UnsupportedProfileRevision {
+            expected: SANDBOX_PROFILE_REVISION,
+            actual: profile.profile_revision,
+        });
+    }
+    match profile.profile_id {
+        SandboxProfileId::AgentNetworkedBuild
+            if !matches!(profile.network, SandboxNetworkPolicy::ProxyOnly { .. }) =>
+        {
+            return Err(SandboxError::ProfileIdentityMismatch(
+                "agent-networked-build requires proxy-only networking",
+            ));
+        }
+        SandboxProfileId::AgentIsolatedRun
+            if profile.enforcement != SandboxEnforcement::IsolatedTask =>
+        {
+            return Err(SandboxError::ProfileIdentityMismatch(
+                "agent-isolated-run requires isolated-task enforcement",
+            ));
+        }
+        SandboxProfileId::DangerFullAccess
+            if !matches!(profile.network, SandboxNetworkPolicy::Host) =>
+        {
+            return Err(SandboxError::ProfileIdentityMismatch(
+                "danger-full-access requires explicit host networking",
+            ));
+        }
+        _ => {}
+    }
     if !profile.environment.clear_inherited {
         return Err(SandboxError::InheritedEnvironmentNotCleared);
+    }
+    if profile.additional_permissions.filesystem.len() > MAX_ADDITIONAL_FILESYSTEM_GRANTS
+        || profile.additional_permissions.network.len() > MAX_ADDITIONAL_NETWORK_GRANTS
+        || profile.additional_permissions.secrets.len() > MAX_ADDITIONAL_SECRET_GRANTS
+    {
+        return Err(SandboxError::AdditionalPermissionsTooLarge);
     }
     for (name, value) in &profile.environment.variables {
         if name.is_empty() || name.contains('=') || name.contains('\0') {
@@ -72,7 +113,11 @@ pub fn canonicalize_sandbox_profile(
         }
     }
     if profile.resources.wall_time_ms == Some(0)
+        || profile.resources.max_cpu_time_ms == Some(0)
+        || profile.resources.max_memory_bytes == Some(0)
+        || profile.resources.max_disk_bytes == Some(0)
         || profile.resources.max_processes == Some(0)
+        || profile.resources.max_open_files == Some(0)
         || profile.resources.max_output_bytes == Some(0)
     {
         return Err(SandboxError::ZeroResourceLimit);
@@ -94,6 +139,46 @@ pub fn canonicalize_sandbox_profile(
         .into_iter()
         .map(|(path, access)| SandboxPathRule { path, access })
         .collect();
+
+    let mut additional_rules = BTreeMap::<PathBuf, SandboxPathAccess>::new();
+    for rule in &profile.additional_permissions.filesystem {
+        let path = normalize_absolute_path(&rule.path)?;
+        additional_rules
+            .entry(path)
+            .and_modify(|existing| *existing = stricter_access(*existing, rule.access))
+            .or_insert(rule.access);
+    }
+    canonical.additional_permissions.filesystem = additional_rules
+        .into_iter()
+        .map(|(path, access)| SandboxPathRule { path, access })
+        .collect();
+
+    let mut network_grants = profile
+        .additional_permissions
+        .network
+        .iter()
+        .map(|grant| match grant {
+            SandboxNetworkGrant::Host { host } => {
+                let host = host.trim().to_ascii_lowercase();
+                validate_allowed_host(&host)?;
+                Ok(SandboxNetworkGrant::Host { host })
+            }
+            SandboxNetworkGrant::UnixSocket { path } => Ok(SandboxNetworkGrant::UnixSocket {
+                path: normalize_absolute_path(path)?,
+            }),
+        })
+        .collect::<Result<Vec<_>, SandboxError>>()?;
+    network_grants.sort();
+    network_grants.dedup();
+    canonical.additional_permissions.network = network_grants;
+
+    for grant in &profile.additional_permissions.secrets {
+        if !valid_identifier(&grant.binding_id) || !valid_identifier(&grant.audience) {
+            return Err(SandboxError::InvalidSecretGrant);
+        }
+    }
+    canonical.additional_permissions.secrets.sort();
+    canonical.additional_permissions.secrets.dedup();
 
     let mut executables = profile
         .process
@@ -129,9 +214,7 @@ pub fn canonicalize_sandbox_profile(
         }
         for host in allowed_hosts.iter_mut() {
             *host = host.trim().to_ascii_lowercase();
-            if host.is_empty() || host.contains('/') || host.contains('\0') {
-                return Err(SandboxError::InvalidAllowedHost(host.clone()));
-            }
+            validate_allowed_host(host)?;
         }
         allowed_hosts.sort();
         allowed_hosts.dedup();
@@ -144,6 +227,26 @@ pub fn canonicalize_sandbox_profile(
     }
 
     Ok(canonical)
+}
+
+fn validate_allowed_host(host: &str) -> Result<(), SandboxError> {
+    if host.is_empty()
+        || host.len() > 253
+        || !host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'*'))
+    {
+        return Err(SandboxError::InvalidAllowedHost(host.into()));
+    }
+    Ok(())
+}
+
+fn valid_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b':'))
 }
 
 pub fn canonicalize_terminal_command(
@@ -323,6 +426,12 @@ impl CapabilityLeaseLedger {
 
 #[derive(Debug, Error)]
 pub enum SandboxError {
+    #[error("unsupported sandbox profile revision {actual}; expected {expected}")]
+    UnsupportedProfileRevision { expected: u64, actual: u64 },
+    #[error("sandbox profile identity does not match its policy: {0}")]
+    ProfileIdentityMismatch(&'static str),
+    #[error("sandbox additional permissions exceed their bounded grant counts")]
+    AdditionalPermissionsTooLarge,
     #[error("sandbox paths must be absolute: {0}")]
     RelativePath(PathBuf),
     #[error("sandbox paths may not contain parent traversal: {0}")]
@@ -345,6 +454,8 @@ pub enum SandboxError {
     EmptyProxyUrl,
     #[error("invalid proxy allow-list host {0:?}")]
     InvalidAllowedHost(String),
+    #[error("invalid secret grant binding or audience")]
+    InvalidSecretGrant,
     #[error("invalid macOS Mach service {0:?}")]
     InvalidMacOsMachService(String),
     #[error("failed to serialize sandbox digest input: {0}")]
@@ -393,13 +504,15 @@ mod tests {
 
     use hyper_term_protocol::{
         SandboxEnforcement, SandboxEnvironmentPolicy, SandboxFileSystemPolicy, SandboxLifetime,
-        SandboxNetworkPolicy, SandboxProcessPolicy, SandboxResourceLimits,
+        SandboxNetworkPolicy, SandboxProcessPolicy, SandboxResourceLimits, SandboxSecretGrant,
     };
 
     use super::*;
 
     fn profile(rules: Vec<SandboxPathRule>) -> SandboxProfile {
         SandboxProfile {
+            profile_id: SandboxProfileId::AgentWorkspace,
+            profile_revision: SANDBOX_PROFILE_REVISION,
             enforcement: SandboxEnforcement::Native,
             filesystem: SandboxFileSystemPolicy { rules },
             network: SandboxNetworkPolicy::Offline,
@@ -408,6 +521,7 @@ mod tests {
             process: SandboxProcessPolicy::default(),
             resources: SandboxResourceLimits::default(),
             lifetime: SandboxLifetime::OneOperation,
+            additional_permissions: Default::default(),
         }
     }
 
@@ -488,6 +602,80 @@ mod tests {
                 .iter()
                 .all(|rule| rule.access == SandboxPathAccess::Deny)
         );
+    }
+
+    #[test]
+    fn additional_permissions_are_canonical_and_digest_bound() {
+        let mut first = profile(Vec::new());
+        first.additional_permissions.filesystem = vec![
+            SandboxPathRule {
+                path: "/tmp/extra".into(),
+                access: SandboxPathAccess::Read,
+            },
+            SandboxPathRule {
+                path: "/tmp/extra".into(),
+                access: SandboxPathAccess::Write,
+            },
+        ];
+        first.additional_permissions.network = vec![
+            SandboxNetworkGrant::Host {
+                host: "API.EXAMPLE.COM".into(),
+            },
+            SandboxNetworkGrant::Host {
+                host: "api.example.com".into(),
+            },
+        ];
+        let mut second = profile(Vec::new());
+        second.additional_permissions.filesystem = vec![SandboxPathRule {
+            path: "/tmp/extra".into(),
+            access: SandboxPathAccess::Write,
+        }];
+        second.additional_permissions.network = vec![SandboxNetworkGrant::Host {
+            host: "api.example.com".into(),
+        }];
+
+        assert_eq!(
+            sandbox_profile_digest(&first).unwrap(),
+            sandbox_profile_digest(&second).unwrap()
+        );
+        assert_ne!(
+            sandbox_profile_digest(&profile(Vec::new())).unwrap(),
+            sandbox_profile_digest(&second).unwrap()
+        );
+    }
+
+    #[test]
+    fn additional_permissions_are_bounded_and_validate_hosts() {
+        let mut too_many = profile(Vec::new());
+        too_many.additional_permissions.secrets = (0..33)
+            .map(|index| SandboxSecretGrant {
+                binding_id: format!("secret-{index}"),
+                audience: "agent".into(),
+            })
+            .collect();
+        assert!(matches!(
+            canonicalize_sandbox_profile(&too_many),
+            Err(SandboxError::AdditionalPermissionsTooLarge)
+        ));
+
+        let mut invalid_host = profile(Vec::new());
+        invalid_host.additional_permissions.network = vec![SandboxNetworkGrant::Host {
+            host: "api.example.com/path".into(),
+        }];
+        assert!(matches!(
+            canonicalize_sandbox_profile(&invalid_host),
+            Err(SandboxError::InvalidAllowedHost(_))
+        ));
+    }
+
+    #[test]
+    fn built_in_profile_identity_must_match_enforcement() {
+        let mut isolated = profile(Vec::new());
+        isolated.profile_id = SandboxProfileId::AgentIsolatedRun;
+        assert!(matches!(
+            canonicalize_sandbox_profile(&isolated),
+            Err(SandboxError::ProfileIdentityMismatch(_))
+        ));
     }
 
     #[test]

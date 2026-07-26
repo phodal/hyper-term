@@ -28,12 +28,12 @@ use hyper_term_drivers::{
     stage_codex_auth_file,
 };
 use hyper_term_protocol::{
-    AcceptedGenUiArtifact, ArtifactId, BlockId, BlockKind, BlockPatch, GenUiArtifactCandidate,
-    GenUiBugCapsule, GenUiBugCapsuleEnvironment, GenUiRuntimeTraceAppendRequest,
-    GenUiRuntimeTraceProjection, LocalMcpServerRuntimeReceipt, LocalMcpToolCallReceipt,
-    MessageRole, OperationAction, OperationCompletion, OperationId, OperationKind,
-    OperationOutcome, OperationState, PermissionDecision, RemoteMcpServerRuntimeReceipt,
-    RemoteMcpToolCallReceipt, RiskClass, TaskId, TerminalCommand,
+    AcceptedGenUiArtifact, ArtifactId, AttentionKey, BlockId, BlockKind, BlockPatch,
+    GenUiArtifactCandidate, GenUiBugCapsule, GenUiBugCapsuleEnvironment,
+    GenUiRuntimeTraceAppendRequest, GenUiRuntimeTraceProjection, LocalMcpServerRuntimeReceipt,
+    LocalMcpToolCallReceipt, MessageRole, OperationAction, OperationCompletion, OperationId,
+    OperationKind, OperationOutcome, OperationState, PermissionDecision,
+    RemoteMcpServerRuntimeReceipt, RemoteMcpToolCallReceipt, RiskClass, TaskId, TerminalCommand,
 };
 use hyper_term_sandbox::{IsolatedTaskTermination, LimaTaskRunner};
 use serde::Serialize;
@@ -578,7 +578,10 @@ pub async fn spawn_agent_gateway(
             "/agent/providers",
             get(agent_provider_statuses).post(agent_provider_statuses),
         )
-        .route("/agent/attention", get(agent_attention))
+        .route(
+            "/agent/attention",
+            get(agent_attention).post(acknowledge_agent_attention),
+        )
         .route(
             "/agent/session",
             get(snapshot_session)
@@ -1822,6 +1825,29 @@ fn constant_time_eq(candidate: &[u8], expected: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    fn agent_turn_request(prompt: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "prompt": prompt,
+            "contract": {
+                "intent": "delegate",
+                "goal": prompt,
+                "scope": ["workspace"],
+                "constraints": ["broker every effect"],
+                "definition_of_done": ["evidence recorded"],
+                "attachments": [],
+                "requested_capabilities": [
+                    "shell",
+                    "sandbox.isolated_task",
+                    "mcp.tool",
+                    "mcp.remote.connect",
+                    "workspace.write"
+                ],
+                "attention_policy": "normal"
+            }
+        }))
+        .expect("turn request")
+    }
+
     include!("agent_gateway/tests_core.rs");
     include!("agent_gateway/tests_session.rs");
     include!("agent_gateway/tests_effects.rs");

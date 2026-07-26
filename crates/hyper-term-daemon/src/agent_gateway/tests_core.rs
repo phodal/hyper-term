@@ -48,6 +48,8 @@
         std::fs::create_dir_all(&runtime_home).unwrap();
         std::fs::create_dir_all(&runtime_temp).unwrap();
         let mut profile = SandboxProfile {
+            profile_id: hyper_term_protocol::SandboxProfileId::AgentWorkspace,
+            profile_revision: hyper_term_protocol::SANDBOX_PROFILE_REVISION,
             enforcement: SandboxEnforcement::Native,
             filesystem: SandboxFileSystemPolicy::default(),
             network: SandboxNetworkPolicy::Offline,
@@ -56,6 +58,7 @@
             process: SandboxProcessPolicy::default(),
             resources: SandboxResourceLimits::default(),
             lifetime: SandboxLifetime::OneTask,
+            additional_permissions: Default::default(),
         };
         profile
             .process
@@ -1439,7 +1442,7 @@ done
             gateway.address(),
             &turn_path,
             "POST",
-            b"/goal Ship the compact Agent UI",
+            &agent_turn_request("/goal Ship the compact Agent UI"),
         )
         .await;
         assert_eq!(status, StatusCode::ACCEPTED.as_u16(), "{body:?}");
@@ -1577,7 +1580,7 @@ done
             gateway.address(),
             &turn_path,
             "POST",
-            b"Reply with the live marker",
+            &agent_turn_request("Reply with the live marker"),
         )
         .await;
         assert_eq!(status, StatusCode::ACCEPTED.as_u16(), "{body:?}");

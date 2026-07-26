@@ -148,6 +148,17 @@ impl SandboxLauncher for LimaIsolatedTaskLauncher {
                 "Lima requires isolated_task, offline, one_operation".into(),
             ));
         }
+        if !profile.additional_permissions.is_empty()
+            || profile.resources.max_cpu_time_ms.is_some()
+            || profile.resources.max_memory_bytes.is_some()
+            || profile.resources.max_disk_bytes.is_some()
+            || profile.resources.max_open_files.is_some()
+        {
+            return Err(SandboxError::Backend(
+                "Lima cannot enforce the requested additional permissions or resource limits"
+                    .into(),
+            ));
+        }
         let command = canonicalize_terminal_command(&request.command)?;
         Ok(SandboxLaunchPlan {
             compiled: CompiledSandboxProfile {

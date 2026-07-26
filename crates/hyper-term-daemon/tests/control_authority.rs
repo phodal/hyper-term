@@ -3,19 +3,144 @@
 use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
+use std::collections::BTreeMap;
+#[cfg(target_os = "macos")]
+use std::path::PathBuf;
+#[cfg(target_os = "macos")]
+use std::process::Command;
+
+#[cfg(target_os = "macos")]
+use hyper_term_core::{SandboxCompileRequest, SandboxLauncher};
 use hyper_term_daemon::{
     AgentCapabilityClient, AgentCapabilityClientError, AgentCapabilityPolicy,
     BrokeredMcpRuntimeConfig, ControlClient, DaemonState, spawn_agent_capability_server,
     spawn_agent_capability_server_with_policy,
 };
+#[cfg(target_os = "macos")]
+use hyper_term_daemon::{ControlClientError, spawn_unix_server};
+#[cfg(target_os = "macos")]
+use hyper_term_protocol::{
+    Actor, SandboxEnforcement, SandboxEnvironmentPolicy, SandboxFileSystemPolicy, SandboxLifetime,
+    SandboxNetworkPolicy, SandboxPathAccess, SandboxPathRule, SandboxProcessPolicy, SandboxProfile,
+    SandboxResourceLimits, TerminalCommand,
+};
 use hyper_term_protocol::{
     AgentCapabilityRequest, AgentCapabilityRequestId, AgentCapabilityResponse, BlockPayload,
     OperationId, OperationOutcome, OperationState, TaskId, canonical_mcp_json_bytes,
 };
+#[cfg(target_os = "macos")]
+use hyper_term_sandbox::MacOsSeatbeltLauncher;
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
 
 const TIMEOUT: Duration = Duration::from_secs(3);
+
+#[test]
+#[cfg(target_os = "macos")]
+fn hostile_seatbelt_provider_cannot_authenticate_desktop_control() {
+    const CHILD_MARKER: &str = "HYPER_TERM_HOSTILE_CONTROL_CHILD";
+    const SOCKET_ENV: &str = "HYPER_TERM_HOSTILE_CONTROL_SOCKET";
+
+    if std::env::var_os(CHILD_MARKER).is_some() {
+        let socket = PathBuf::from(std::env::var_os(SOCKET_ENV).expect("hostile socket path"));
+        let error = match ControlClient::connect(&socket, TIMEOUT) {
+            Ok(_) => panic!("an uncredentialed provider gained desktop authority"),
+            Err(error) => error,
+        };
+        assert!(matches!(
+            error,
+            ControlClientError::HandshakeRejected(response)
+                if matches!(*response, hyper_term_protocol::ControlResponse::Error { ref code, .. } if code == "upgrade_required")
+        ));
+        return;
+    }
+
+    let directory = tempdir().unwrap();
+    let socket = directory.path().join("control").join("hyperd.sock");
+    let state = DaemonState::open(directory.path().join("state")).unwrap();
+    let _server = spawn_unix_server(&socket, state).unwrap();
+    let executable = std::env::current_exe().unwrap().canonicalize().unwrap();
+    let runtime_rules = ["/System", "/usr", "/bin", "/sbin", "/Library"]
+        .into_iter()
+        .map(|path| SandboxPathRule {
+            path: PathBuf::from(path),
+            access: SandboxPathAccess::Read,
+        });
+    let profile = SandboxProfile {
+        profile_id: hyper_term_protocol::SandboxProfileId::AgentNetworkedBuild,
+        profile_revision: hyper_term_protocol::SANDBOX_PROFILE_REVISION,
+        enforcement: SandboxEnforcement::Native,
+        filesystem: SandboxFileSystemPolicy {
+            rules: runtime_rules
+                .chain([
+                    SandboxPathRule {
+                        path: executable.clone(),
+                        access: SandboxPathAccess::Read,
+                    },
+                    SandboxPathRule {
+                        path: directory.path().to_path_buf(),
+                        access: SandboxPathAccess::Read,
+                    },
+                ])
+                .collect(),
+        },
+        network: SandboxNetworkPolicy::ProxyOnly {
+            proxy_url: "http://127.0.0.1:9".into(),
+            allowed_hosts: vec!["provider.invalid".into()],
+            allowed_unix_sockets: vec![socket.clone()],
+        },
+        environment: SandboxEnvironmentPolicy {
+            clear_inherited: true,
+            variables: BTreeMap::from([
+                (CHILD_MARKER.into(), "1".into()),
+                (SOCKET_ENV.into(), socket.to_string_lossy().into_owned()),
+                ("LANG".into(), "C.UTF-8".into()),
+                ("PATH".into(), "/usr/bin:/bin:/usr/sbin:/sbin".into()),
+            ]),
+        },
+        platform: Default::default(),
+        process: SandboxProcessPolicy {
+            allow_child_processes: false,
+            allow_any_executable: false,
+            allowed_executables: vec![executable.clone()],
+        },
+        resources: SandboxResourceLimits::default(),
+        lifetime: SandboxLifetime::OneOperation,
+        additional_permissions: Default::default(),
+    };
+    let plan = MacOsSeatbeltLauncher
+        .compile(&SandboxCompileRequest {
+            operation_id: OperationId::new(),
+            operation_revision: 1,
+            actor: Actor::Agent {
+                adapter: "hostile-provider-regression".into(),
+            },
+            command: TerminalCommand {
+                program: executable.to_string_lossy().into_owned(),
+                args: vec![
+                    "--exact".into(),
+                    "hostile_seatbelt_provider_cannot_authenticate_desktop_control".into(),
+                    "--nocapture".into(),
+                ],
+                cwd: Some(directory.path().to_path_buf()),
+                env: BTreeMap::new(),
+            },
+            profile,
+        })
+        .unwrap();
+    let mut command = Command::new(&plan.command.program);
+    command.args(&plan.command.args).env_clear();
+    command.envs(&plan.command.env);
+    command.current_dir(plan.command.cwd.as_ref().unwrap());
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "hostile Seatbelt provider regression failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
 
 #[test]
 fn agent_capability_endpoint_is_a_private_narrow_task_scoped_protocol() {

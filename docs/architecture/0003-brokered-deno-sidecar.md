@@ -4,6 +4,11 @@
 - Date: 2026-07-18
 - Depends on: [ADR 0002](0002-runtime-authority-boundaries.md)
 
+> Platform reconciliation (2026-07-25): packaged Deno runtime artifacts are
+> currently qualified only for Apple Silicon and Intel macOS. Linux containment
+> tests do not constitute a packaged Linux product, and Windows is unsupported.
+> Per-platform size gates apply only when a new target is explicitly qualified.
+
 ## Context
 
 The Agentic UI toolchain needs TypeScript/TSX, npm and JSR packages, language

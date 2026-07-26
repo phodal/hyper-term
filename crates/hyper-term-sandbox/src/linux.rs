@@ -85,6 +85,8 @@ pub fn probe_linux_bubblewrap() -> Result<(), SandboxError> {
     use std::time::{Duration, Instant};
 
     let profile = SandboxProfile {
+        profile_id: hyper_term_protocol::SandboxProfileId::AgentReadOnly,
+        profile_revision: hyper_term_protocol::SANDBOX_PROFILE_REVISION,
         enforcement: SandboxEnforcement::Native,
         filesystem: SandboxFileSystemPolicy {
             rules: crate::native_runtime_read_paths()
@@ -105,6 +107,7 @@ pub fn probe_linux_bubblewrap() -> Result<(), SandboxError> {
         },
         resources: SandboxResourceLimits::default(),
         lifetime: SandboxLifetime::OneOperation,
+        additional_permissions: Default::default(),
     };
     let plan = LinuxBubblewrapLauncher.compile(&SandboxCompileRequest {
         operation_id: OperationId::new(),
@@ -281,8 +284,17 @@ fn validate_supported_contract(profile: &SandboxProfile) -> Result<(), SandboxEr
             "macOS platform capabilities cannot be compiled for Linux",
         ));
     }
+    if !profile.additional_permissions.is_empty() {
+        return Err(backend_error(
+            "additional permissions must be composed by the permission broker before Bubblewrap compilation",
+        ));
+    }
     if profile.resources.wall_time_ms.is_some()
+        || profile.resources.max_cpu_time_ms.is_some()
+        || profile.resources.max_memory_bytes.is_some()
+        || profile.resources.max_disk_bytes.is_some()
         || profile.resources.max_processes.is_some()
+        || profile.resources.max_open_files.is_some()
         || profile.resources.max_output_bytes.is_some()
     {
         return Err(backend_error(
@@ -562,6 +574,8 @@ mod tests {
             env: BTreeMap::from([("PATH".into(), "/runtime/bin".into())]),
         };
         let profile = SandboxProfile {
+            profile_id: hyper_term_protocol::SandboxProfileId::AgentWorkspace,
+            profile_revision: hyper_term_protocol::SANDBOX_PROFILE_REVISION,
             enforcement: SandboxEnforcement::Native,
             filesystem: SandboxFileSystemPolicy {
                 rules: vec![
@@ -593,6 +607,7 @@ mod tests {
             },
             resources: SandboxResourceLimits::default(),
             lifetime: SandboxLifetime::OneOperation,
+            additional_permissions: Default::default(),
         };
         (
             SandboxCompileRequest {
@@ -770,6 +785,8 @@ mod tests {
                 env: BTreeMap::new(),
             },
             profile: SandboxProfile {
+                profile_id: hyper_term_protocol::SandboxProfileId::AgentWorkspace,
+                profile_revision: hyper_term_protocol::SANDBOX_PROFILE_REVISION,
                 enforcement: SandboxEnforcement::Native,
                 filesystem: SandboxFileSystemPolicy { rules },
                 network: SandboxNetworkPolicy::Offline,
@@ -782,6 +799,7 @@ mod tests {
                 },
                 resources: SandboxResourceLimits::default(),
                 lifetime: SandboxLifetime::OneOperation,
+                additional_permissions: Default::default(),
             },
         };
         let compilation = LinuxBubblewrapLauncher

@@ -25,11 +25,46 @@ pub(super) async fn agent_attention(
         return *response;
     }
     match runtime.attention() {
-        Ok(sessions) => json_response(StatusCode::OK, &AgentAttentionResponse { sessions }),
+        Ok(response) => json_response(StatusCode::OK, &response),
         Err(_) => status_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Agent attention projection failed",
         ),
+    }
+}
+
+pub(super) async fn acknowledge_agent_attention(
+    State(runtime): State<AgentGatewayRuntime>,
+    Query(query): Query<AgentSessionQuery>,
+    body: Bytes,
+) -> Response {
+    if let Err(response) = authorize_gateway_token(&runtime, &query) {
+        return *response;
+    }
+    if body.len() > 2 * 1024 {
+        return status_response(StatusCode::PAYLOAD_TOO_LARGE, "Attention key is too large");
+    }
+    let key = match serde_json::from_slice::<AttentionKey>(&body) {
+        Ok(key) => key,
+        Err(_) => return status_response(StatusCode::BAD_REQUEST, "Attention key is invalid"),
+    };
+    let acknowledged_at_ms = match crate::now_ms() {
+        Ok(value) => value,
+        Err(_) => {
+            return status_response(StatusCode::INTERNAL_SERVER_ERROR, "Clock is unavailable");
+        }
+    };
+    match runtime
+        .config
+        .daemon
+        .acknowledge_attention(key, acknowledged_at_ms)
+    {
+        Ok(()) => secure_response(
+            StatusCode::NO_CONTENT,
+            "text/plain; charset=utf-8",
+            Body::empty(),
+        ),
+        Err(_) => status_response(StatusCode::CONFLICT, "Attention item is stale"),
     }
 }
 
@@ -1241,10 +1276,11 @@ pub(super) async fn start_turn(
         Ok(session_id) => session_id,
         Err(response) => return *response,
     };
-    let prompt = match String::from_utf8(body.to_vec()) {
-        Ok(prompt) if !prompt.trim().is_empty() => prompt,
+    let request = match serde_json::from_slice::<AgentTurnRequest>(&body) {
+        Ok(request) if !request.prompt.trim().is_empty() => request,
         _ => return status_response(StatusCode::BAD_REQUEST, "Agent prompt is invalid"),
     };
+    let prompt = request.prompt;
     let is_goal_command = prompt.trim() == "/goal" || prompt.trim().starts_with("/goal ");
     let result = if is_goal_command {
         tokio::task::spawn_blocking(move || runtime.apply_goal_command(session_id, &prompt))
@@ -1252,7 +1288,7 @@ pub(super) async fn start_turn(
             .map_err(|_| SessionError::Thread)
             .and_then(|result| result)
     } else {
-        runtime.submit_turn(session_id, prompt)
+        runtime.submit_turn(session_id, prompt, request.contract)
     };
     match result {
         Ok(response) => json_response(StatusCode::ACCEPTED, &response),

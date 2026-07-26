@@ -46,15 +46,21 @@ macro_rules! uuid_id {
 }
 
 uuid_id!(ArtifactId);
+uuid_id!(EvidenceBundleId);
 uuid_id!(BlockId);
 uuid_id!(ClientId);
 uuid_id!(EventId);
+uuid_id!(HumanShellCommandId);
 uuid_id!(InteractionId);
 uuid_id!(InputLeaseId);
+uuid_id!(ModelDisclosureId);
 uuid_id!(OperationId);
+uuid_id!(ReplayProposalId);
 uuid_id!(RequestId);
+uuid_id!(ResourceLeaseId);
 uuid_id!(RunId);
 uuid_id!(SandboxLeaseId);
 uuid_id!(TaskId);
+uuid_id!(TaskContractId);
 uuid_id!(TerminalId);
 uuid_id!(TerminalAttachmentId);

@@ -1063,6 +1063,7 @@ mod tests {
             task_id: TaskId::new(),
             operation_id: OperationId::new(),
             revision: 4,
+            task_contract: None,
             kind: OperationKind::RemoteMcpConnect,
             action: OperationAction::RemoteMcpConnect {
                 connect: Box::new(connect),
@@ -1080,6 +1081,7 @@ mod tests {
             task_id: TaskId::new(),
             operation_id: OperationId::new(),
             revision: 7,
+            task_contract: None,
             kind: OperationKind::RemoteMcpTool,
             action: OperationAction::RemoteMcpToolCall { call },
             summary: "Call reviewed HTTPS fixture".into(),

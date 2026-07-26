@@ -1,7 +1,8 @@
 # ADR 0021: Record human shell work in the same operation ledger
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-07-25
+- Accepted: 2026-07-26
 - Depends on: [ADR 0002](0002-runtime-authority-boundaries.md),
   [ADR 0009](0009-rust-acp-mcp-adapters.md),
   [ADR 0011](0011-versioned-block-render-document.md), and
@@ -30,21 +31,23 @@ Human shell work is recorded in the same Operation Ledger as agent work.
 Recording is not governing: this ADR adds evidence, and changes neither the
 authority nor the semantics of an ordinary terminal.
 
-Shell integration supplies command boundaries as untrusted hints. Hyper Term
-ingests OSC 133 and OSC 633 prompt, command, and exit markers plus OSC 7 cwd,
-and ships reviewed zsh and bash init snippets. Consistent with ADR 0009 and
-ADR 0014, a marker is a presentation hint that any child process can forge. It
-may group and label a block; it may never establish actor identity, satisfy an
-approval, mint a lease, assert completion, or change policy.
+Reviewed zsh and bash integration supplies command boundaries over an
+authenticated, one-session side channel. The daemon issues a random token to
+the shell integration, validates an HMAC over each framed marker, consumes the
+token before user commands run, and never places it in the transcript. Raw OSC
+133 or OSC 633 emitted by a child remains untrusted terminal output and cannot
+create or group a human command block. OSC 7 may still update presentation cwd
+metadata, but it never establishes actor identity, satisfies an approval, mints
+a lease, asserts completion, or changes policy.
 
 A completed human command becomes a ledger entry with `Actor::User`,
 `SandboxEnforcement` absent, and no approval — because the user already had that
 authority. An agent command remains a proposal with an approval, a compiled
 profile, and a one-use lease. Both appear on one timeline with the same query
 surface, and each states which authority actually ran it. The receipt for a
-human command records command, cwd, exit or signal, duration, terminal identity,
-and transcript byte range; it does not claim a sandbox boundary that was not
-applied.
+human command records a redacted command presentation, a digest of the exact
+command bytes, cwd, exit or signal, duration, terminal identity, and transcript
+byte range; it does not claim a sandbox boundary that was not applied.
 
 The user terminal keeps its existing contract exactly. Keystrokes, signals,
 resize, alternate screen, job control, and mouse reporting reach the PTY
@@ -69,14 +72,24 @@ provider call; recording a command never sends it anywhere.
 
 - The ledger can finally answer "who did this" across both actors, which is the
   precondition for task story, model view, and cross-task search in ADR 0024.
-- Command blocks need stable transcript coordinates, so this work depends on the
-  canonical VT screen model tracked in `docs/production-readiness.md` P0.6 and
-  should be sequenced with it.
+- Command blocks use offsets in the existing ordered PTY transcript. They do
+  not depend on a canonical VT cell-grid model.
 - A new class of potentially sensitive content enters durable state. Retention,
   redaction, and the per-workspace opt-out are part of this decision, not a
   follow-up.
 - `BlockKind::Terminal` gains a real payload and therefore a real Native
   renderer, replacing the inert fallback it currently receives.
+
+## Implementation evidence
+
+- `shell-integration/hyper-term.{zsh,bash}` implements the reviewed framing
+  snippets; `hyper_term_daemon::shell_integration` validates authentication,
+  ordering, bounds, and redaction before journaling.
+- `OpenUserShell` remains unchanged. Recording is opt-in through the distinct
+  `OpenRecordedUserShell` request and therefore fails back to the ordinary PTY
+  path without changing terminal input semantics.
+- Human receipts project into the same ledger and `BlockKind::Terminal` path as
+  agent operations, with `Actor::User` and `sandbox_enforced = false`.
 
 ## Validation
 

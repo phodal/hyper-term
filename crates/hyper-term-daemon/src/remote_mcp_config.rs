@@ -284,6 +284,8 @@ pub fn load_remote_mcp_host_config(
             },
             credentials: credential.into_iter().collect(),
             sandbox: Some(SandboxProfile {
+                profile_id: hyper_term_protocol::SandboxProfileId::AgentReadOnly,
+                profile_revision: hyper_term_protocol::SANDBOX_PROFILE_REVISION,
                 enforcement: SandboxEnforcement::Native,
                 filesystem: SandboxFileSystemPolicy::default(),
                 network: SandboxNetworkPolicy::Offline,
@@ -294,8 +296,10 @@ pub fn load_remote_mcp_host_config(
                     wall_time_ms: Some(entry.budget.wall_time_ms),
                     max_processes: Some(1),
                     max_output_bytes: Some(entry.budget.output_bytes),
+                    ..SandboxResourceLimits::default()
                 },
                 lifetime: SandboxLifetime::OneTask,
+                additional_permissions: Default::default(),
             }),
         };
         let (execution_context, _) =

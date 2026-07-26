@@ -1073,6 +1073,8 @@ mod tests {
         }
         let workspace = workspace.canonicalize().unwrap();
         let profile = SandboxProfile {
+            profile_id: hyper_term_protocol::SandboxProfileId::AgentWorkspace,
+            profile_revision: hyper_term_protocol::SANDBOX_PROFILE_REVISION,
             enforcement: SandboxEnforcement::Native,
             filesystem: SandboxFileSystemPolicy::default(),
             network: SandboxNetworkPolicy::Offline,
@@ -1081,6 +1083,7 @@ mod tests {
             process: SandboxProcessPolicy::default(),
             resources: SandboxResourceLimits::default(),
             lifetime: SandboxLifetime::OneTask,
+            additional_permissions: Default::default(),
         };
         let spec = ExecutionContextSpec {
             schema_version: EXECUTION_CONTEXT_SCHEMA_VERSION,
@@ -1137,6 +1140,7 @@ mod tests {
             task_id: TaskId::new(),
             operation_id: OperationId::new(),
             revision: 4,
+            task_contract: None,
             kind: OperationKind::McpServerLaunch,
             action: OperationAction::McpServerLaunch { launch },
             summary: "Start reviewed fixture MCP".into(),
@@ -1153,6 +1157,7 @@ mod tests {
             task_id: TaskId::new(),
             operation_id: OperationId::new(),
             revision: 7,
+            task_contract: None,
             kind: OperationKind::McpTool,
             action: OperationAction::McpToolCall { call },
             summary: "Read reviewed fixture metadata".into(),

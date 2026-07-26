@@ -4,6 +4,10 @@
 - Date: 2026-07-18
 - Depends on: [ADR 0001](0001-hybrid-renderer-spike.md)
 
+> Capability note (2026-07-25): Computer Use references in this ADR define a
+> future authority boundary. The current product has no Computer Use driver,
+> capture path, approval projection, or evidence renderer.
+
 ## Context
 
 Hyper Term is moving from a terminal spike to an agentic workbench that can

@@ -154,13 +154,15 @@ test "Agent snapshot renders trusted operation and approval blocks" {
     } }, &fx);
 
     try testing.expectEqual(main.AgentTurnStatus.waiting_approval, model.agent_turn_status);
-    try testing.expectEqual(@as(usize, 4), model.agentBlocks().len);
-    try testing.expectEqualStrings("What changed?", model.agentBlocks()[0].content());
-    try testing.expectEqualStrings("The Agent tab now streams **BlockDocument** messages.", model.agentBlocks()[1].content());
-    try testing.expect(model.agentBlocks()[2].isOperation());
-    try testing.expectEqualStrings("Codex shell request", model.agentBlocks()[2].operationKindLabel());
-    try testing.expect(model.agentBlocks()[3].isApprovalPending());
-    try testing.expectEqual(@as(u64, 3), model.agentBlocks()[3].operation_revision);
+    try testing.expectEqual(@as(usize, 5), model.agentBlocks().len);
+    try testing.expect(model.agentBlocks()[0].isDiagnostic());
+    try testing.expect(std.mem.indexOf(u8, model.agentBlocks()[0].content(), "title: Agent") != null);
+    try testing.expectEqualStrings("What changed?", model.agentBlocks()[1].content());
+    try testing.expectEqualStrings("The Agent tab now streams **BlockDocument** messages.", model.agentBlocks()[2].content());
+    try testing.expect(model.agentBlocks()[3].isOperation());
+    try testing.expectEqualStrings("Codex shell request", model.agentBlocks()[3].operationKindLabel());
+    try testing.expect(model.agentBlocks()[4].isApprovalPending());
+    try testing.expectEqual(@as(u64, 3), model.agentBlocks()[4].operation_revision);
 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -451,6 +453,85 @@ test "Agent system notices remain one line until explicitly expanded" {
     arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     tree = try buildTree(arena_state.allocator(), &model);
     try testing.expect(containsText(tree.root, "Provider restored a bounded session notice."));
+}
+
+test "unsupported and diagnostic Rust blocks render as inert Native diagnostics" {
+    const agent_url = "http://127.0.0.1:55321/?token=abcdef0123456789abcdef0123456789";
+    var model = main.initialModelWithServices("", agent_url);
+    var fx = main.Effects.init(testing.allocator);
+    defer fx.deinit();
+    fx.executor = .fake;
+
+    main.update(&model, .choose_agent, &fx);
+    model.session_slots[1].agent_connection = .ready;
+    model.agent_snapshot_in_flight_session_id = 2;
+    main.update(&model, .{ .agent_snapshot_received = .{
+        .key = main.agent_snapshot_effect_key_base + 2,
+        .status = 200,
+        .body =
+        \\{"status":"completed","document":{"revision":8,"blocks":[
+        \\  {"schema_version":3,"block_id":"00000000-0000-4000-8000-000000000071","block_revision":1,"kind":"task","render_slot":"session_header","trust_class":"trusted_chrome","lifecycle":"running","attention":"none","payload":{"type":"task","title":"Bounded task"}},
+        \\  {"schema_version":3,"block_id":"00000000-0000-4000-8000-000000000072","block_revision":2,"kind":"receipt","render_slot":"timeline","trust_class":"trusted_chrome","lifecycle":"succeeded","attention":"none","payload":{"type":"operation_receipt","executor":"hyper-term-daemon","succeeded":true,"outcome":"succeeded","summary":"Receipt evidence"}},
+        \\  {"schema_version":3,"block_id":"00000000-0000-4000-8000-000000000073","block_revision":3,"kind":"terminal","render_slot":"timeline","trust_class":"trusted_chrome","lifecycle":"running","attention":"none","payload":{"type":"terminal","terminal_id":"77777777-7777-4777-8777-777777777777","command":"cargo test","byte_count":4096}},
+        \\  {"schema_version":3,"block_id":"00000000-0000-4000-8000-000000000074","block_revision":1,"kind":"review","render_slot":"attention","trust_class":"trusted_chrome","lifecycle":"succeeded","attention":"review_ready","payload":{"type":"review","summary":"Review is ready"}},
+        \\  {"schema_version":3,"block_id":"00000000-0000-4000-8000-000000000075","block_revision":1,"kind":"diagnostic","render_slot":"attention","trust_class":"trusted_chrome","lifecycle":"failed","attention":"failed","payload":{"type":"diagnostic","code":"daemon_protocol","message":"Projection mismatch"}},
+        \\  {"schema_version":99,"block_id":"00000000-0000-4000-8000-000000000076","block_revision":1,"kind":"future_kind","render_slot":"timeline","trust_class":"untrusted_content","lifecycle":"draft","attention":"none","payload":{"type":"future_payload"}}
+        \\]}}
+        ,
+    } }, &fx);
+
+    try testing.expectEqual(@as(usize, 6), model.agentBlocks().len);
+    for (model.agentBlocks()) |*block| {
+        try testing.expect(block.isDiagnostic());
+        try testing.expect(std.mem.indexOf(u8, block.content(), "exposes no actions") != null);
+    }
+    try testing.expect(std.mem.indexOf(u8, model.agentBlocks()[0].content(), "title: Bounded task") != null);
+    try testing.expect(std.mem.indexOf(u8, model.agentBlocks()[1].content(), "Receipt evidence") != null);
+    try testing.expect(std.mem.indexOf(u8, model.agentBlocks()[2].content(), "terminal_id:") != null);
+    try testing.expect(std.mem.indexOf(u8, model.agentBlocks()[3].content(), "Review is ready") != null);
+    try testing.expect(std.mem.indexOf(u8, model.agentBlocks()[4].content(), "daemon_protocol") != null);
+    try testing.expect(std.mem.indexOf(u8, model.agentBlocks()[5].content(), "schema_version: 99") != null);
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const tree = try buildTree(arena_state.allocator(), &model);
+    try testing.expect(findByLabel(tree.root, "Agent protocol diagnostic") != null);
+    try testing.expect(containsText(tree.root, "Projection mismatch"));
+    try testing.expect(containsText(tree.root, "future_kind"));
+}
+
+test "Task Contracts and authenticated human shell receipts have Native evidence renderers" {
+    const agent_url = "http://127.0.0.1:55321/?token=abcdef0123456789abcdef0123456789";
+    var model = main.initialModelWithServices("", agent_url);
+    var fx = main.Effects.init(testing.allocator);
+    defer fx.deinit();
+    fx.executor = .fake;
+
+    main.update(&model, .choose_agent, &fx);
+    model.session_slots[1].agent_connection = .ready;
+    model.agent_snapshot_in_flight_session_id = 2;
+    main.update(&model, .{ .agent_snapshot_received = .{
+        .key = main.agent_snapshot_effect_key_base + 2,
+        .status = 200,
+        .body =
+        \\{"status":"completed","document":{"revision":2,"blocks":[
+        \\  {"schema_version":4,"block_id":"00000000-0000-4000-8000-000000000091","block_revision":1,"kind":"task_contract","trust_class":"trusted_chrome","payload":{"type":"task_contract","contract":{"schema_version":1,"contract_id":"11111111-1111-4111-8111-111111111111","task_id":"22222222-2222-4222-8222-222222222222","revision":2,"digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","draft":{"intent":"delegate","goal":"Implement the accepted ADRs"}}}},
+        \\  {"schema_version":4,"block_id":"00000000-0000-4000-8000-000000000092","block_revision":2,"kind":"terminal","trust_class":"untrusted_content","payload":{"type":"human_shell_command","receipt":{"command_id":"33333333-3333-4333-8333-333333333333","task_id":"22222222-2222-4222-8222-222222222222","command_digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","command":"cargo test TOKEN=[REDACTED]","cwd":"/workspace","exit_code":0,"started_at_ms":1,"finished_at_ms":2}}}
+        \\]}}
+        ,
+    } }, &fx);
+
+    try testing.expectEqual(@as(usize, 2), model.agentBlocks().len);
+    try testing.expect(model.agentBlocks()[0].kind == .contract);
+    try testing.expect(model.agentBlocks()[1].kind == .human_shell);
+    try testing.expect(std.mem.indexOf(u8, model.agentBlocks()[0].content(), "Implement the accepted ADRs") != null);
+    try testing.expect(std.mem.indexOf(u8, model.agentBlocks()[1].content(), "[REDACTED]") != null);
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const tree = try buildTree(arena_state.allocator(), &model);
+    try testing.expect(findByLabel(tree.root, "Task Contract") != null);
+    try testing.expect(findByLabel(tree.root, "Human shell command") != null);
 }
 
 test "empty ACP plans remain hidden as low-signal activity" {
@@ -971,10 +1052,12 @@ test "untrusted operation metadata cannot enter trusted approval chrome" {
         ,
     } }, &fx);
 
-    try testing.expectEqual(@as(usize, 1), model.agentBlocks().len);
-    try testing.expect(model.agentBlocks()[0].isApproval());
-    try testing.expectEqualStrings("Agent effect", model.agentBlocks()[0].operationKindLabel());
-    try testing.expectEqualStrings("Review the real proposal", model.agentBlocks()[0].content());
+    try testing.expectEqual(@as(usize, 3), model.agentBlocks().len);
+    try testing.expect(model.agentBlocks()[0].isDiagnostic());
+    try testing.expect(model.agentBlocks()[1].isApproval());
+    try testing.expect(model.agentBlocks()[2].isDiagnostic());
+    try testing.expectEqualStrings("Agent effect", model.agentBlocks()[1].operationKindLabel());
+    try testing.expectEqualStrings("Review the real proposal", model.agentBlocks()[1].content());
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const tree = try buildTree(arena_state.allocator(), &model);

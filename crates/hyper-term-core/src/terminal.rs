@@ -181,6 +181,19 @@ impl TerminalSessionHandle {
         lock(&self.inner.killer)?.kill()?;
         Ok(())
     }
+
+    /// Delivers the terminal interrupt character to the foreground process
+    /// group without terminating the owning shell/session. This is distinct
+    /// from `close`, which kills the task-owned child.
+    pub fn interrupt(&self) -> Result<(), TerminalError> {
+        if self.snapshot().exit.is_some() {
+            return Ok(());
+        }
+        let mut writer = lock(&self.inner.writer)?;
+        writer.write_all(&[0x03])?;
+        writer.flush()?;
+        Ok(())
+    }
 }
 
 struct TerminalSession {
@@ -754,6 +767,8 @@ mod tests {
                 env: BTreeMap::new(),
             },
             profile: hyper_term_protocol::SandboxProfile {
+                profile_id: hyper_term_protocol::SandboxProfileId::AgentWorkspace,
+                profile_revision: hyper_term_protocol::SANDBOX_PROFILE_REVISION,
                 enforcement: SandboxEnforcement::Native,
                 filesystem: SandboxFileSystemPolicy::default(),
                 network: SandboxNetworkPolicy::Offline,
@@ -762,6 +777,7 @@ mod tests {
                 process: SandboxProcessPolicy::default(),
                 resources: SandboxResourceLimits::default(),
                 lifetime: SandboxLifetime::OneOperation,
+                additional_permissions: Default::default(),
             },
         };
         let plan = crate::TestOnlyUnenforcedSandboxLauncher

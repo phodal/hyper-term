@@ -12,6 +12,9 @@
   approval evidence in ADR 0002, ADR 0009, and ADR 0014, plus generated-artifact
   review evidence in ADR 0004
 
+<!-- adr-fact: protocol_version=15 -->
+<!-- adr-fact: visual_quality_checker_version=hyper-term-objective-v5 -->
+
 ## Context
 
 Hyper Term deliberately separates trusted machine authority from untrusted
@@ -856,9 +859,15 @@ of the desktop protocol:
   Expiry, explicit drop, invalid-request budget exhaustion, and provider
   session teardown close every stream, unlink the socket, clear bindings, and
   cancel work that was not dispatched.
-- The general desktop wire protocol is version 12 and no longer contains the
+- The general desktop wire protocol is version 14, requires a launch-scoped
+  credential after same-UID verification, and no longer contains the
   proposal, authorized-run, or raw broker-execution variants. Broker execution
   remains a Rust-internal API used by the dedicated capability state machine.
+- The control socket is bound inside an already-private owner-checked
+  directory. Missing credentials receive `upgrade_required`; invalid
+  credentials receive `authentication_failed` before a subscription, input
+  lease, shell, or user decision can be created. A real macOS Seatbelt hostile
+  provider regression proves that knowing the socket path is insufficient.
 - Protocol, catalog, task-scope, request-binding, replay, event filtering,
   capacity, expiry, invalid-budget, disconnect, and cancellation regressions
   run in the Rust suite. The packaged macOS strict ACP -> MCP -> approval path

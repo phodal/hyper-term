@@ -5,6 +5,7 @@
     <input-group label="Agent prompt composer" height="{agentComposerHeight}">
       <textarea size="sm" text="{agentComposerText}" placeholder="Ask, use /commands, or mention a $skill" on-input="agent_composer_changed" on-submit="send_agent_prompt" disabled="{agentComposerInputDisabled}" autofocus="{agentComposerAutofocus}" label="Agent prompt" />
       <input-group-actions>
+        <button size="sm" variant="outline" on-press="cycle_agent_task_intent" label="Select Task Contract intent">{agentTaskIntentLabel}</button>
         <if test="{agent_command_count > 0}">
           <stack>
             <button size="sm" variant="ghost" icon="plus" on-press="toggle_agent_command_picker" disabled="{agentCapabilityBusy}" label="Agent commands"></button>
@@ -73,6 +74,9 @@
           <if test="{hasAgentExecutionContext}">
             <button size="sm" variant="ghost" icon="circle-dot" on-press="toggle_agent_execution_context" label="Inspect Agent execution context">{agentExecutionContextSummary}</button>
           </if>
+          <if test="{hasAgentLocalMcp}">
+            <button size="sm" variant="ghost" icon="terminal" selected="{agentLocalMcpPanelOpen}" on-press="toggle_agent_local_mcp" label="Manage Local MCP servers">{agentLocalMcpSummary}</button>
+          </if>
           <if test="{hasAgentRemoteMcp}">
             <button size="sm" variant="ghost" icon="external-link" selected="{agentRemoteMcpPanelOpen}" on-press="toggle_agent_remote_mcp" label="Manage Remote MCP servers">{agentRemoteMcpSummary}</button>
           </if>
@@ -115,7 +119,6 @@
             <column gap="5">
               <text foreground="text_muted"><span mono="true">Try: Review the current app for experience and performance issues</span></text>
               <text foreground="text_muted"><span mono="true">Try: Explain this repository and identify the riskiest module</span></text>
-              <text foreground="text_muted"><span mono="true">Try: Implement a small change and show the diff before applying it</span></text>
             </column>
             <row gap="6" cross="center">
               <badge variant="secondary">Conversation</badge>

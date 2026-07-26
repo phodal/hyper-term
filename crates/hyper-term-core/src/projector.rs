@@ -71,6 +71,41 @@ impl BlockProjector {
                 block.lifecycle = BlockLifecycle::Running;
                 vec![self.upsert(block, event.sequence)?]
             }
+            DomainEvent::TaskContractRecorded { contract } => {
+                let block_id = stable_block_id("task-contract", contract.contract_id.to_string());
+                let mut block = BlockEnvelope::new(
+                    block_id,
+                    self.task_id,
+                    BlockKind::TaskContract,
+                    event.sequence,
+                    BlockPayload::TaskContract {
+                        contract: contract.clone(),
+                    },
+                );
+                block.trust_class = TrustClass::TrustedChrome;
+                block.lifecycle = BlockLifecycle::Succeeded;
+                block.render_slot = RenderSlot::SessionHeader;
+                vec![self.upsert(block, event.sequence)?]
+            }
+            DomainEvent::HumanShellCommandRecorded { receipt } => {
+                let block_id = stable_block_id("human-shell", receipt.command_id.to_string());
+                let mut block = BlockEnvelope::new(
+                    block_id,
+                    self.task_id,
+                    BlockKind::Terminal,
+                    event.sequence,
+                    BlockPayload::HumanShellCommand {
+                        receipt: receipt.clone(),
+                    },
+                );
+                block.trust_class = TrustClass::UntrustedContent;
+                block.lifecycle = if receipt.exit_code == Some(0) {
+                    BlockLifecycle::Succeeded
+                } else {
+                    BlockLifecycle::Failed
+                };
+                vec![self.upsert(block, event.sequence)?]
+            }
             DomainEvent::MessageAppended {
                 block_id,
                 role,
@@ -292,6 +327,14 @@ impl BlockProjector {
                 vec![self.upsert(block, event.sequence)?]
             }
             DomainEvent::SandboxProfileCompiled { .. }
+            | DomainEvent::ModelDisclosureRecorded { .. }
+            | DomainEvent::AttentionAcknowledged { .. }
+            | DomainEvent::TaskControlApplied { .. }
+            | DomainEvent::TaskDependencyDeclared { .. }
+            | DomainEvent::ResourceLeaseAcquired { .. }
+            | DomainEvent::ResourceLeaseReleased { .. }
+            | DomainEvent::ResourceLeaseConflict { .. }
+            | DomainEvent::TaskProcessReconciled { .. }
             | DomainEvent::OperationExecutionContextCompiled { .. }
             | DomainEvent::SandboxLeaseIssued { .. }
             | DomainEvent::SandboxReceiptRecorded { .. }
@@ -305,6 +348,7 @@ impl BlockProjector {
                 terminal_id,
                 command,
                 size,
+                ..
             } => {
                 let block_id = stable_block_id("terminal", terminal_id.to_string());
                 let mut block = BlockEnvelope::new(
@@ -835,6 +879,7 @@ mod tests {
                 Some(operation_id),
                 DomainEvent::OperationProposed {
                     revision: 1,
+                    task_contract: None,
                     kind: OperationKind::Shell,
                     action: hyper_term_protocol::OperationAction::Shell {
                         command: hyper_term_protocol::TerminalCommand {
@@ -872,6 +917,7 @@ mod tests {
                 Some(operation_id),
                 DomainEvent::OperationProposed {
                     revision: 1,
+                    task_contract: None,
                     kind: OperationKind::Shell,
                     action: hyper_term_protocol::OperationAction::Shell {
                         command: hyper_term_protocol::TerminalCommand {
@@ -935,6 +981,7 @@ mod tests {
             Some(operation_id),
             DomainEvent::OperationProposed {
                 revision: 1,
+                task_contract: None,
                 kind: OperationKind::Other("fixture".into()),
                 action: hyper_term_protocol::OperationAction::Opaque {
                     kind: "fixture".into(),

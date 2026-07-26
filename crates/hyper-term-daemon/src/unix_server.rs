@@ -1,5 +1,6 @@
 use std::io;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,21 +13,29 @@ use crate::agent_capability::{
 use hyper_term_protocol::{
     AGENT_CAPABILITY_PROTOCOL_VERSION, AgentCapabilityEvent, AgentCapabilityFrame,
     AgentCapabilityRequest, AgentCapabilityRequestEnvelope, AgentCapabilityResponse,
-    AgentCapabilityResponseEnvelope, AgentCapabilityWireError, canonical_mcp_json_bytes,
-    read_agent_capability_frame, write_agent_capability_frame,
+    AgentCapabilityResponseEnvelope, AgentCapabilityWireError, DesktopControlToken,
+    canonical_mcp_json_bytes, read_agent_capability_frame, write_agent_capability_frame,
 };
 use sha2::{Digest, Sha256};
+
+use crate::DesktopControlCredential;
 
 #[derive(Clone)]
 struct ConnectionAuthority {
     control: Arc<CapabilityControl>,
+    desktop_credential: DesktopControlCredential,
 }
 
 impl ConnectionAuthority {
-    fn desktop() -> Self {
+    fn desktop(desktop_credential: DesktopControlCredential) -> Self {
         Self {
             control: CapabilityControl::desktop(),
+            desktop_credential,
         }
+    }
+
+    fn authenticates(&self, credential: Option<&str>) -> bool {
+        self.desktop_credential.matches(credential)
     }
 
     fn allows_request(&self, _request: &ControlRequest) -> bool {
@@ -58,6 +67,7 @@ pub struct UnixServerHandle {
     path: PathBuf,
     stop: Arc<AtomicBool>,
     control: Arc<CapabilityControl>,
+    desktop_credential: Option<DesktopControlCredential>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -66,6 +76,10 @@ impl UnixServerHandle {
         self.stop.store(true, Ordering::Release);
         self.control
             .revoke(CapabilityRevocationReason::ServerDropped);
+    }
+
+    pub fn desktop_credential(&self) -> Option<&DesktopControlCredential> {
+        self.desktop_credential.as_ref()
     }
 }
 
@@ -83,7 +97,15 @@ pub fn spawn_unix_server(
     path: impl AsRef<Path>,
     state: DaemonState,
 ) -> Result<UnixServerHandle, DaemonError> {
-    spawn_server(path, state, ConnectionAuthority::desktop())
+    spawn_unix_server_with_credential(path, state, DesktopControlCredential::generate())
+}
+
+pub fn spawn_unix_server_with_credential(
+    path: impl AsRef<Path>,
+    state: DaemonState,
+    credential: DesktopControlCredential,
+) -> Result<UnixServerHandle, DaemonError> {
+    spawn_server(path, state, ConnectionAuthority::desktop(credential))
 }
 
 /// Starts a server-assigned, task-scoped endpoint for the MCP connector inside
@@ -157,6 +179,7 @@ fn spawn_agent_server(
         path,
         stop,
         control,
+        desktop_credential: None,
         thread: Some(thread),
     })
 }
@@ -183,15 +206,20 @@ fn spawn_server(
         path,
         stop,
         control: authority.control,
+        desktop_credential: Some(authority.desktop_credential),
         thread: Some(thread),
     })
 }
 
-pub fn run_unix_server(path: impl AsRef<Path>, state: DaemonState) -> Result<(), DaemonError> {
+pub fn run_unix_server(
+    path: impl AsRef<Path>,
+    state: DaemonState,
+    credential: DesktopControlCredential,
+) -> Result<(), DaemonError> {
     let path = path.as_ref().to_path_buf();
     let listener = bind_socket(&path)?;
     let _cleanup = SocketCleanup(path);
-    let authority = ConnectionAuthority::desktop();
+    let authority = ConnectionAuthority::desktop(credential);
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => spawn_connection(stream, state.clone(), authority.clone())?,
@@ -212,8 +240,7 @@ impl Drop for SocketCleanup {
 
 fn bind_socket(path: &Path) -> Result<UnixListener, DaemonError> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+        crate::private_fs::ensure_private_directory(parent)?;
     }
     if let Ok(metadata) = fs::symlink_metadata(path) {
         if !metadata.file_type().is_socket() {
@@ -262,6 +289,10 @@ fn spawn_connection(
     // the framed protocol blocking and avoid treating a handshake race as
     // an invalid frame.
     stream.set_nonblocking(false)?;
+    if !peer_uid_matches_process(&stream)? {
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+        return Ok(());
+    }
     let Some(connection) = authority.control.register_connection(&stream)? else {
         let _ = stream.shutdown(std::net::Shutdown::Both);
         return Ok(());
@@ -306,6 +337,10 @@ fn spawn_agent_connection(
     scope: AgentServerScope,
 ) -> Result<(), DaemonError> {
     stream.set_nonblocking(false)?;
+    if !peer_uid_matches_process(&stream)? {
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+        return Ok(());
+    }
     let Some(connection) = scope.control.register_connection(&stream)? else {
         let _ = stream.shutdown(std::net::Shutdown::Both);
         return Ok(());
@@ -748,6 +783,7 @@ fn handle_connection(
                 ControlRequest::Hello {
                     client_id,
                     protocol_version,
+                    credential,
                 },
         }) => {
             if protocol_version != PROTOCOL_VERSION {
@@ -758,6 +794,22 @@ fn handle_connection(
                         message: format!(
                             "client requested {protocol_version}, daemon supports {PROTOCOL_VERSION}"
                         ),
+                    },
+                )?;
+                return Ok(());
+            }
+            if !authority.authenticates(credential.as_ref().map(DesktopControlToken::expose_secret))
+            {
+                let code = if credential.is_some() {
+                    "authentication_failed"
+                } else {
+                    "upgrade_required"
+                };
+                writer.response(
+                    Some(request_id),
+                    ControlResponse::Error {
+                        code: code.into(),
+                        message: "authenticated desktop control Hello is required".into(),
                     },
                 )?;
                 return Ok(());
@@ -860,6 +912,61 @@ fn handle_connection(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn peer_uid_matches_process(stream: &UnixStream) -> io::Result<bool> {
+    let mut credentials = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut credentials).cast(),
+            &raw mut length,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(credentials.uid == unsafe { libc::geteuid() })
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
+fn peer_uid_matches_process(stream: &UnixStream) -> io::Result<bool> {
+    let mut uid = 0;
+    let mut gid = 0;
+    let result = unsafe { libc::getpeereid(stream.as_raw_fd(), &raw mut uid, &raw mut gid) };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(uid == unsafe { libc::geteuid() })
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+)))]
+fn peer_uid_matches_process(_stream: &UnixStream) -> io::Result<bool> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "peer credential verification is unavailable on this Unix platform",
+    ))
+}
+
 struct ClientLeaseCleanup {
     state: DaemonState,
     client_id: ClientId,
@@ -910,6 +1017,73 @@ fn handle_request(
             ControlRequest::CreateTask { title } => state
                 .create_task(title)
                 .map(|task_id| ControlResponse::TaskCreated { task_id }),
+            ControlRequest::RecordTaskContract {
+                task_id,
+                expected_revision,
+                draft,
+            } => state
+                .record_task_contract(task_id, expected_revision, draft)
+                .map(|contract| ControlResponse::TaskContractRecorded { contract }),
+            ControlRequest::GetTaskContract { task_id } => state
+                .task_contract(task_id)
+                .map(|contract| ControlResponse::TaskContractSnapshot { contract }),
+            ControlRequest::RecordModelDisclosure { task_id, receipt } => state
+                .record_model_disclosure(task_id, receipt)
+                .map(|()| ControlResponse::Ack),
+            ControlRequest::GetAttentionInbox => state
+                .attention_inbox()
+                .map(|inbox| ControlResponse::AttentionInbox { inbox }),
+            ControlRequest::AcknowledgeAttention {
+                key,
+                acknowledged_at_ms,
+            } => state
+                .acknowledge_attention(key, acknowledged_at_ms)
+                .map(|()| ControlResponse::Ack),
+            ControlRequest::ControlTask { command } => state
+                .control_task(command)
+                .map(|result| ControlResponse::TaskControlled { result }),
+            ControlRequest::AcquireResourceLease {
+                task_id,
+                expected_task_revision,
+                resource,
+                ttl_ms,
+                now_ms,
+            } => state
+                .acquire_resource_lease(task_id, expected_task_revision, resource, ttl_ms, now_ms)
+                .map(|lease| ControlResponse::ResourceLeaseGranted { lease }),
+            ControlRequest::ReleaseResourceLease {
+                task_id,
+                lease_id,
+                reason,
+            } => state
+                .release_resource_lease(task_id, lease_id, reason)
+                .map(|()| ControlResponse::Ack),
+            ControlRequest::DeclareTaskDependency {
+                task_id,
+                dependency_task_id,
+            } => state
+                .declare_task_dependency(task_id, dependency_task_id)
+                .map(|()| ControlResponse::Ack),
+            ControlRequest::GetTaskGraph => state
+                .task_graph()
+                .map(|graph| ControlResponse::TaskGraph { graph }),
+            ControlRequest::GetLedgerReadModel { view } => state
+                .ledger_read_model(view)
+                .map(|model| ControlResponse::LedgerReadModel { model }),
+            ControlRequest::SearchLedger { query } => state
+                .search_ledger(&query)
+                .map(|entries| ControlResponse::LedgerSearchResults { entries }),
+            ControlRequest::ExportEvidenceBundle { task_id } => state
+                .export_evidence_bundle(task_id)
+                .map(|bundle| ControlResponse::EvidenceBundle { bundle }),
+            ControlRequest::ProposeSafeReplay {
+                task_id,
+                operation_id,
+                review_only,
+                preconditions,
+            } => state
+                .propose_safe_replay(task_id, operation_id, review_only, preconditions)
+                .map(|proposal| ControlResponse::ReplayProposed { proposal }),
             ControlRequest::ProposeOperation {
                 task_id,
                 kind,
@@ -919,6 +1093,31 @@ fn handle_request(
                 required_capabilities,
             } => state
                 .propose_operation(task_id, kind, action, summary, risk, required_capabilities)
+                .map(|record| ControlResponse::OperationUpdated {
+                    operation_id: record.operation_id,
+                    revision: record.revision,
+                    state: record.state,
+                }),
+            ControlRequest::ProposeContractOperation {
+                task_id,
+                contract,
+                kind,
+                action,
+                summary,
+                risk,
+                required_capabilities,
+            } => state
+                .propose_contract_operation(
+                    task_id,
+                    crate::ContractOperationProposal {
+                        contract,
+                        kind,
+                        action,
+                        summary,
+                        risk,
+                        required_capabilities,
+                    },
+                )
                 .map(|record| ControlResponse::OperationUpdated {
                     operation_id: record.operation_id,
                     revision: record.revision,
@@ -984,6 +1183,9 @@ fn handle_request(
                 .map(|terminal_id| ControlResponse::TerminalCreated { terminal_id }),
             ControlRequest::OpenUserShell { cwd, size } => state
                 .open_user_shell(cwd, size)
+                .map(|terminal_id| ControlResponse::TerminalCreated { terminal_id }),
+            ControlRequest::OpenRecordedUserShell { task_id, cwd, size } => state
+                .open_recorded_user_shell(task_id, cwd, size)
                 .map(|terminal_id| ControlResponse::TerminalCreated { terminal_id }),
             ControlRequest::ResizeTerminal {
                 terminal_id,

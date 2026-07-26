@@ -4,6 +4,13 @@
 - Date: 2026-07-18
 - Depends on: [ADR 0006](0006-semantic-time-travel-debug.md),
   [ADR 0009](0009-rust-acp-mcp-adapters.md)
+- Refined by: [ADR 0018](0018-reconcile-shipped-block-document.md)
+
+> Reconciliation (2026-07-25): the vocabulary, envelope, patch protocol,
+> renderer routing, and history limits below describe the target architecture.
+> ADR 0018 is authoritative for the shipped schema-3 contract: three patch
+> operations, an explicit 128-block Native tail window, and inert diagnostic
+> fallback. Computer Use is planned and is not a shipped Block renderer.
 
 ## Context
 
@@ -297,7 +304,7 @@ equivalence tests even when their pixels differ.
 
 ## Implementation evidence (2026-07-19)
 
-Block schema version 2 adds the first real `ArtifactBlock` projection. The Block
+Block schema version 3 introduced the first real `ArtifactBlock` projection. The Block
 contains the accepted ID, source revision, entrypoint, compiler identity, and
 content digest; bundle, CSS, and source-map bytes remain in the Rust-owned
 resource store. One stable task-derived block ID is upserted for each accepted
@@ -370,8 +377,9 @@ the in-flight snapshot race.
   `content` and `locations` use complete-collection replacement semantics.
 - Randomized snapshot/patch loss, reordering, and restart tests either converge
   to the same digest or request a new snapshot; they never silently diverge.
-- A transcript with 100,000 mixed-height blocks stays within declared renderer
-  node, memory, and frame-time budgets while preserving stable IDs and anchors.
+- Before replacing the explicit 128-block Native tail window, a transcript with
+  100,000 mixed-height blocks must stay within declared renderer node, memory,
+  and frame-time budgets while preserving stable IDs and anchors.
 - No test creates one WebView per block; pool limits, eviction, restoration,
   cross-profile isolation, stale-lease rejection, focus transfer, and bridge
   policy are explicit and observable.
@@ -379,5 +387,6 @@ the in-flight snapshot race.
   the complete Block document or passing bulk data through a JSON command bridge.
 - Native, trusted-WebView, isolated-WebView, and fallback renderers produce the
   same action IDs and lifecycle projection for shared fixtures.
-- Replay mode renders approvals, tools, terminals, MCP/ACP, and Computer Use as
-  observations and proves that no external effect is invoked.
+- Replay mode renders the shipped approval, tool, terminal, and MCP/ACP
+  observations and proves that no external effect is invoked. Computer Use is a
+  future gate for a future driver and renderer.

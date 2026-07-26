@@ -116,6 +116,11 @@ fn validate_supported_contract(profile: &SandboxProfile) -> Result<(), SandboxEr
         ));
     }
     validate_network_policy(&profile.network)?;
+    if !profile.additional_permissions.is_empty() {
+        return Err(backend_error(
+            "additional permissions must be composed by the permission broker before Seatbelt compilation",
+        ));
+    }
     if !matches!(
         profile.lifetime,
         SandboxLifetime::OneOperation | SandboxLifetime::OneTask
@@ -125,7 +130,11 @@ fn validate_supported_contract(profile: &SandboxProfile) -> Result<(), SandboxEr
         ));
     }
     if profile.resources.wall_time_ms.is_some()
+        || profile.resources.max_cpu_time_ms.is_some()
+        || profile.resources.max_memory_bytes.is_some()
+        || profile.resources.max_disk_bytes.is_some()
         || profile.resources.max_processes.is_some()
+        || profile.resources.max_open_files.is_some()
         || profile.resources.max_output_bytes.is_some()
     {
         return Err(backend_error(
@@ -390,6 +399,11 @@ fn compile_policy(
 }
 
 fn validate_network_policy(network: &SandboxNetworkPolicy) -> Result<(), SandboxError> {
+    if matches!(network, SandboxNetworkPolicy::Host) {
+        return Err(backend_error(
+            "Seatbelt Agent profiles do not support unbrokered host networking",
+        ));
+    }
     if let SandboxNetworkPolicy::ProxyOnly { allowed_hosts, .. } = network
         && allowed_hosts.is_empty()
     {
@@ -512,6 +526,8 @@ mod tests {
             },
         ]);
         SandboxProfile {
+            profile_id: hyper_term_protocol::SandboxProfileId::AgentWorkspace,
+            profile_revision: hyper_term_protocol::SANDBOX_PROFILE_REVISION,
             enforcement: SandboxEnforcement::Native,
             filesystem: SandboxFileSystemPolicy { rules },
             network: SandboxNetworkPolicy::Offline,
@@ -533,6 +549,7 @@ mod tests {
             },
             resources: SandboxResourceLimits::default(),
             lifetime: SandboxLifetime::OneOperation,
+            additional_permissions: Default::default(),
         }
     }
 
@@ -672,6 +689,34 @@ mod tests {
         assert!(
             MacOsSeatbeltLauncher
                 .compile(&request(limited, "true", Vec::new()))
+                .is_err()
+        );
+
+        let mut memory_limited = fixture.profile();
+        memory_limited.resources.max_memory_bytes = Some(64 * 1024 * 1024);
+        assert!(
+            MacOsSeatbeltLauncher
+                .compile(&request(memory_limited, "true", Vec::new()))
+                .is_err()
+        );
+
+        let mut elevated = fixture.profile();
+        elevated.additional_permissions.filesystem = vec![SandboxPathRule {
+            path: fixture.workspace.join("extra"),
+            access: SandboxPathAccess::Write,
+        }];
+        assert!(
+            MacOsSeatbeltLauncher
+                .compile(&request(elevated, "true", Vec::new()))
+                .is_err()
+        );
+
+        let mut host_network = fixture.profile();
+        host_network.profile_id = hyper_term_protocol::SandboxProfileId::DangerFullAccess;
+        host_network.network = SandboxNetworkPolicy::Host;
+        assert!(
+            MacOsSeatbeltLauncher
+                .compile(&request(host_network, "true", Vec::new()))
                 .is_err()
         );
     }

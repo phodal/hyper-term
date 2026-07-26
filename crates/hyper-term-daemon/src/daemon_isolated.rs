@@ -110,6 +110,10 @@ impl DaemonState {
                     operation_id,
                     expected_revision + 1,
                     &authorized.plan.compiled,
+                    SandboxReceiptEvidence {
+                        supervision_lost: true,
+                        ..SandboxReceiptEvidence::for_authorization(&authorized)
+                    },
                     started_at_ms,
                     now_ms().unwrap_or(started_at_ms),
                     SandboxOutcome::Unknown,
@@ -140,6 +144,15 @@ impl DaemonState {
                 (SandboxOutcome::Failed, OperationState::Failed)
             }
         };
+        let receipt_evidence = SandboxReceiptEvidence {
+            lease_id: authorized.lease_id,
+            approval_correlation: authorized.approval_correlation.clone(),
+            worktree_revision: Some(receipt.source_revision.clone()),
+            result_digests: vec![receipt.changes.inventory_sha256.clone()],
+            cancelled: matches!(receipt.termination, IsolatedTaskTermination::Cancelled),
+            timed_out: matches!(receipt.termination, IsolatedTaskTermination::TimedOut),
+            supervision_lost: false,
+        };
         let previous = lock(&self.inner.isolated_results)?.insert(
             operation_id,
             IsolatedResult {
@@ -154,6 +167,7 @@ impl DaemonState {
             operation_id,
             expected_revision + 1,
             &authorized.plan.compiled,
+            receipt_evidence,
             receipt.started_at_ms,
             receipt.finished_at_ms,
             outcome,
