@@ -359,11 +359,6 @@ fn agentProjectionGroup(block: AgentBlockWire) AgentProjectionGroup {
 }
 
 fn intentionallyHiddenAgentBlock(block: AgentBlockWire) bool {
-    if (std.mem.eql(u8, block.kind, "task") and
-        std.mem.eql(u8, block.payload.type, "task") and
-        block.schema_version == 4 and block.payload.title != null and
-        block.render_slot != null and std.mem.eql(u8, block.render_slot.?, "session_header") and
-        block.trust_class != null and std.mem.eql(u8, block.trust_class.?, "trusted_chrome")) return true;
     if (std.mem.eql(u8, block.kind, "agent_plan") and
         std.mem.eql(u8, block.payload.type, "agent_plan") and
         block.payload.entries != null and block.payload.entries.?.len == 0) return true;
@@ -437,7 +432,9 @@ fn projectAgentBlocks(model: *Model, blocks: []const AgentBlockWire) void {
         else
             &model.agent_blocks[model.agent_block_count];
         if (!continues) view.id = stableAgentBlockId(block.block_id, block_index);
-        if (renderableAgentBlock(block) and std.mem.eql(u8, block.kind, "message")) {
+        if (renderableAgentBlock(block) and std.mem.eql(u8, block.kind, "task")) {
+            projectTaskBlock(view, block);
+        } else if (renderableAgentBlock(block) and std.mem.eql(u8, block.kind, "message")) {
             const role = parseAgentMessageRole(block.payload.role.?);
             if (role == .thought) {
                 if (view.content_len > 0) appendActivitySlice(view, "\n\n");
@@ -475,6 +472,14 @@ fn projectAgentBlocks(model: *Model, blocks: []const AgentBlockWire) void {
         }
     }
     model.agent_projection_session_id = model.active_session_id;
+}
+
+fn projectTaskBlock(view: *AgentBlockView, block: AgentBlockWire) void {
+    view.kind = .task;
+    view.role = .system;
+    copyActivityTitle(view, "Agent Task");
+    copyActivityMeta(view, block.lifecycle orelse "task");
+    copyAgentBlockContent(view, block.payload.title.?);
 }
 
 fn projectTaskContractBlock(view: *AgentBlockView, block: AgentBlockWire) void {
@@ -596,6 +601,13 @@ fn isSha256(value: []const u8) bool {
 }
 
 fn renderableAgentBlock(block: AgentBlockWire) bool {
+    if (std.mem.eql(u8, block.kind, "task")) {
+        return block.schema_version == 4 and
+            std.mem.eql(u8, block.payload.type, "task") and
+            block.payload.title != null and block.payload.title.?.len > 0 and
+            block.render_slot != null and std.mem.eql(u8, block.render_slot.?, "session_header") and
+            block.trust_class != null and std.mem.eql(u8, block.trust_class.?, "trusted_chrome");
+    }
     if (std.mem.eql(u8, block.kind, "message")) {
         return std.mem.eql(u8, block.payload.type, "message") and
             block.payload.role != null and block.payload.text != null and

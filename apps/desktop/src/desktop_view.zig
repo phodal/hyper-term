@@ -75,6 +75,7 @@ pub fn DesktopView(
                     58 + @min(text_extent, agent_timeline_line_height * 5)
                 else
                     30,
+                .task => 34,
                 .contract, .human_shell, .diagnostic => 42 + @min(text_extent, agent_timeline_line_height * 8),
             };
         }
@@ -497,12 +498,28 @@ pub fn DesktopView(
         fn agentBlockNode(ui: *Ui, model: *const Model, block: anytype) Ui.Node {
             return switch (block.kind) {
                 .message => agentMessageNode(ui, model, block),
+                .task => agentTaskNode(ui, block),
                 .tool_call, .plan => agentActivityNode(ui, block),
                 .operation => agentOperationNode(ui, block),
                 .approval => agentApprovalNode(ui, model, block),
                 .contract, .human_shell => agentEvidenceNode(ui, block),
                 .diagnostic => agentDiagnosticNode(ui, block),
             };
+        }
+
+        fn agentTaskNode(ui: *Ui, block: anytype) Ui.Node {
+            return ui.row(.{
+                .gap = 6,
+                .padding = 6,
+                .cross = .center,
+                .style_tokens = .{ .background = .surface_subtle, .radius = .md },
+                .global_key = canvas.uiKey(block.id),
+                .semantics = .{ .label = block.content() },
+            }, .{
+                ui.icon(.{ .width = 12, .height = 12, .style_tokens = .{ .foreground = .accent } }, "circle-dot"),
+                ui.text(.{ .grow = 1 }, block.content()),
+                ui.el(.badge, .{ .variant = .secondary, .text = block.activityMeta() }, .{}),
+            });
         }
 
         fn agentEvidenceNode(ui: *Ui, block: anytype) Ui.Node {
