@@ -482,6 +482,7 @@ fn projectAgentBlocks(model: *Model, blocks: []const AgentBlockWire) void {
 
 fn projectTaskBlock(view: *AgentBlockView, block: AgentBlockWire) void {
     view.kind = .task;
+    view.render_slot = .session_header;
     view.role = .system;
     copyActivityTitle(view, "Agent Task");
     copyActivityMeta(view, block.lifecycle orelse "task");
@@ -491,6 +492,7 @@ fn projectTaskBlock(view: *AgentBlockView, block: AgentBlockWire) void {
 fn projectTaskContractBlock(view: *AgentBlockView, block: AgentBlockWire) void {
     const contract = block.payload.contract.?;
     view.kind = .contract;
+    view.render_slot = .session_header;
     view.role = .system;
     copyActivityTitle(view, "Task Contract");
     copyActivityMeta(view, contract.draft.intent);
@@ -538,6 +540,7 @@ fn projectTerminalBlock(view: *AgentBlockView, block: AgentBlockWire) void {
 
 fn projectReviewBlock(view: *AgentBlockView, block: AgentBlockWire) void {
     view.kind = .review;
+    view.render_slot = .attention;
     view.role = .system;
     copyActivityTitle(view, "Review ready");
     copyActivityMeta(view, block.lifecycle orelse "ready");
@@ -1106,6 +1109,7 @@ fn projectApprovalBlock(
     blocks: []const AgentBlockWire,
 ) void {
     view.kind = .approval;
+    view.render_slot = .attention;
     copyAgentBlockContent(view, block.payload.prompt.?);
     copyOperationId(view, block.payload.operation_id.?);
     view.operation_revision = block.payload.operation_revision.?;

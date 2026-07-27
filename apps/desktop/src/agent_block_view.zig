@@ -20,6 +20,8 @@ pub const MessageRole = enum { user, agent, system, thought };
 
 pub const BlockKind = enum { message, task, contract, human_shell, receipt, terminal, review, operation, approval, tool_call, plan, diagnostic };
 
+pub const RenderSlot = enum { session_header, timeline, attention };
+
 pub const ToolStatus = enum { pending, in_progress, completed, failed };
 
 pub const Risk = enum {
@@ -58,6 +60,7 @@ pub const DiffFileView = struct {
 pub const BlockView = struct {
     id: u64 = 0,
     kind: BlockKind = .message,
+    render_slot: RenderSlot = .timeline,
     role: MessageRole = .agent,
     content_storage: [max_block_bytes]u8 = [_]u8{0} ** max_block_bytes,
     content_len: usize = 0,
@@ -152,6 +155,18 @@ pub const BlockView = struct {
             .contract, .human_shell, .receipt, .terminal, .review => true,
             else => false,
         };
+    }
+
+    pub fn isTimelineBlock(block: *const BlockView) bool {
+        return block.render_slot == .timeline;
+    }
+
+    pub fn isSessionHeaderBlock(block: *const BlockView) bool {
+        return block.render_slot == .session_header;
+    }
+
+    pub fn isAttentionBlock(block: *const BlockView) bool {
+        return block.render_slot == .attention;
     }
 
     pub fn activityTitle(block: *const BlockView) []const u8 {

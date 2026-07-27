@@ -32,20 +32,48 @@ pub fn DesktopView(
         }
 
         fn agentTimelineBlockIndex(model: *const Model, list_index: u64) ?usize {
-            if (!agentSearchFiltering(model)) {
-                if (list_index < model.agent_block_index_base) return null;
-                const physical = list_index - model.agent_block_index_base;
-                if (physical >= model.agent_block_count) return null;
-                return @intCast(physical);
-            }
+            const filtering = agentSearchFiltering(model);
+            if (!filtering and list_index < model.agent_block_index_base) return null;
+            const target_index = if (filtering) list_index else list_index - model.agent_block_index_base;
             const query = model.agentSearchQuery();
             var match_index: u64 = 0;
             for (model.agent_blocks[0..model.agent_block_count], 0..) |*block, physical| {
-                if (!agent_block_view.matchesQuery(block, query)) continue;
-                if (match_index == list_index) return physical;
+                if (!block.isTimelineBlock() or (filtering and !agent_block_view.matchesQuery(block, query))) continue;
+                if (match_index == target_index) return physical;
                 match_index += 1;
             }
             return null;
+        }
+
+        fn agentSlotBlockCount(model: *const Model, slot: agent_block_view.RenderSlot) usize {
+            var count: usize = 0;
+            for (model.agent_blocks[0..model.agent_block_count]) |*block| {
+                if (block.render_slot != slot) continue;
+                if (slot == .attention and model.isLiveAgentApproval(block)) continue;
+                count += 1;
+            }
+            return count;
+        }
+
+        fn agentSlotNode(ui: *Ui, model: *const Model, slot: agent_block_view.RenderSlot) Ui.Node {
+            const count = agentSlotBlockCount(model, slot);
+            const nodes = ui.arena.alloc(Ui.Node, count) catch {
+                ui.failed = true;
+                return ui.column(.{}, .{});
+            };
+            var node_index: usize = 0;
+            for (model.agent_blocks[0..model.agent_block_count]) |*block| {
+                if (block.render_slot != slot) continue;
+                if (slot == .attention and model.isLiveAgentApproval(block)) continue;
+                var node = agentBlockNode(ui, model, block);
+                node.key = .{ .int = block.id };
+                nodes[node_index] = node;
+                node_index += 1;
+            }
+            return ui.column(.{
+                .gap = 3,
+                .semantics = .{ .label = if (slot == .session_header) "Agent session header" else "Agent attention blocks" },
+            }, .{nodes});
         }
 
         fn agentBlockExtentEstimate(context: ?*const anyopaque, logical_index: u64) f32 {
@@ -155,24 +183,38 @@ pub fn DesktopView(
                     ui.text(.{ .padding = 6, .size = .sm, .style_tokens = .{ .foreground = .text_muted } }, ui.fmt("Older activity is compacted · showing the latest {d} blocks", .{config.max_agent_blocks})),
                     timeline,
                 });
+            const with_session_header = if (agentSlotBlockCount(model, .session_header) == 0)
+                transcript
+            else
+                ui.column(.{ .grow = 1, .gap = 4 }, .{
+                    agentSlotNode(ui, model, .session_header),
+                    transcript,
+                });
             const content = if (model.activeAgentApproval() == null and
                 model.agent_tier2_result_count == 0 and
                 !model.agent_plan_visible and !model.agent_goal_visible and
                 !model.agentLocalMcpPanelOpen() and
                 !model.agentRemoteMcpPanelOpen())
-                transcript
+                with_session_header
             else
                 ui.column(.{ .grow = 1 }, .{
-                    transcript,
+                    with_session_header,
                     agentContextShelfNode(ui, model),
+                });
+            const with_document_attention = if (agentSlotBlockCount(model, .attention) == 0)
+                content
+            else
+                ui.column(.{ .grow = 1, .gap = 4 }, .{
+                    agentSlotNode(ui, model, .attention),
+                    content,
                 });
             const with_attention = if (model.hasAgentInboxAttention())
                 ui.column(.{ .grow = 1, .gap = 4 }, .{
                     agentAttentionInboxNode(ui, model),
-                    content,
+                    with_document_attention,
                 })
             else
-                content;
+                with_document_attention;
             if (model.hasAgentEditor()) return with_attention;
             return ui.column(.{
                 .grow = 1,
@@ -378,9 +420,14 @@ pub fn DesktopView(
                 ui.column(.{ .gap = 5, .padding = 7 }, .{
                     ui.row(.{ .gap = 6, .cross = .center }, .{
                         ui.icon(.{ .width = 13, .height = 13, .style_tokens = .{ .foreground = .warning } }, "alert"),
-                        ui.text(.{ .grow = 1 }, "Decision controls"),
+                        ui.text(.{ .grow = 1 }, block.approvalTitle()),
                         ui.text(.{ .size = .sm, .style_tokens = .{ .foreground = .text_muted } }, ui.fmt("{s} · {s}", .{ block.operationKindLabel(), block.riskLabel() })),
                     }),
+                    ui.text(.{ .wrap = true }, block.content()),
+                    if (block.approval_detail_valid)
+                        ui.text(.{ .wrap = true, .size = .sm, .style_tokens = .{ .foreground = .text_muted } }, block.approvalDetail())
+                    else
+                        ui.text(.{ .wrap = true, .size = .sm, .style_tokens = .{ .foreground = .warning } }, "Rust could not produce complete review detail; Allow is disabled."),
                     ui.row(.{ .gap = 6, .cross = .center }, .{
                         ui.text(.{ .grow = 1, .wrap = true, .size = .sm, .style_tokens = .{ .foreground = .text_muted } }, block.approvalBoundaryLabel()),
                         controls,

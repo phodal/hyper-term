@@ -54,6 +54,14 @@ that shows bounded identity and typed metadata. The card exposes no action and
 never interprets payload text as markup or a command. Only deliberately empty
 Agent plans and empty-after-filter Agent messages may be hidden.
 
+Native preserves the Rust-assigned presentation lanes instead of flattening the
+document into one transcript. `Task` and `TaskContract` project into the
+`session_header` lane; ordinary conversation, operations, receipts, terminals,
+and diagnostics use the virtualized `timeline`; `Approval` and `Review` use the
+`attention` lane. A live approval is rendered once as a pinned card containing
+the Rust-bound review detail and its decision controls. It is not repeated as a
+second transcript card.
+
 ## Consequences
 
 - No journaled block may disappear merely because the Native renderer lacks a
@@ -71,5 +79,8 @@ Agent plans and empty-after-filter Agent messages may be hidden.
 - Native projection fixtures prove specialized schema-v4 `Task`, `Receipt`,
   `Terminal`, and `Review` renderers, and include `Diagnostic`, trust-rejected
   content, and an unknown future kind to prove a visible inert fallback.
+- Native layout fixtures prove session-header and attention blocks are excluded
+  from the virtual timeline, and that live approval detail and actions share one
+  pinned card.
 - Empty Agent plan/message filtering remains explicit and tested.
 - Block schema drift is checked mechanically by `deno task check:adr`.

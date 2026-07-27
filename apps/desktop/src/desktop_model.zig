@@ -1542,12 +1542,11 @@ pub const Model = struct {
     }
 
     pub fn agentSearchResultCount(model: *const Model) usize {
-        if (!model.agentSearchOpen() or !model.hasAgentSearchQuery()) {
-            return model.agent_block_count;
-        }
+        const filtering = model.agentSearchOpen() and model.hasAgentSearchQuery();
         var count: usize = 0;
         for (model.agent_blocks[0..model.agent_block_count]) |*block| {
-            if (agent_block_view.matchesQuery(block, model.agentSearchQuery())) count += 1;
+            if (!block.isTimelineBlock()) continue;
+            if (!filtering or agent_block_view.matchesQuery(block, model.agentSearchQuery())) count += 1;
         }
         return count;
     }

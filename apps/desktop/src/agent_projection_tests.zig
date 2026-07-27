@@ -51,6 +51,12 @@ fn containsText(widget: canvas.Widget, value: []const u8) bool {
     return false;
 }
 
+fn textOccurrenceCount(widget: canvas.Widget, value: []const u8) usize {
+    var count: usize = @intFromBool(std.mem.indexOf(u8, widget.text, value) != null);
+    for (widget.children) |child| count += textOccurrenceCount(child, value);
+    return count;
+}
+
 fn widgetCount(widget: canvas.Widget) usize {
     var count: usize = 1;
     for (widget.children) |child| count += widgetCount(child);
@@ -174,7 +180,10 @@ test "Agent snapshot renders trusted operation and approval blocks" {
     try testing.expect(containsText(tree.root, "[0] forbidden"));
     try testing.expect(containsText(tree.root, "Allow unavailable until Rust can enforce"));
     try testing.expect(findByLabel(tree.root, "Pending Agent approval actions") != null);
-    try testing.expect(containsText(tree.root, "Decision controls"));
+    try testing.expect(containsText(tree.root, "Approval required"));
+    try testing.expect(!containsText(tree.root, "Decision controls"));
+    try testing.expect(!containsText(tree.root, "Approval actions are pinned below"));
+    try testing.expectEqual(@as(usize, 1), textOccurrenceCount(tree.root, "Program: touch"));
     try testing.expect(findByLabel(tree.root, "Agent prompt composer") != null);
     try testing.expect(findByLabel(tree.root, "Stop Agent turn") != null);
     const tokens = main.hyperTermTokens(&model);
@@ -501,6 +510,9 @@ test "schema v4 known blocks use Native renderers while unsupported blocks remai
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const tree = try buildTree(arena_state.allocator(), &model);
+    try testing.expect(findByLabel(tree.root, "Agent session header") != null);
+    try testing.expect(findByLabel(tree.root, "Agent attention blocks") != null);
+    try testing.expectEqual(@as(usize, 4), main.agentTimelineOptions(&model).item_count);
     try testing.expect(findByLabel(tree.root, "codex-acp Agent session 9") != null);
     try testing.expect(findByLabel(tree.root, "Operation receipt") != null);
     try testing.expect(findByLabel(tree.root, "Agent terminal") != null);
@@ -533,13 +545,17 @@ test "Task Contracts and authenticated human shell receipts have Native evidence
 
     try testing.expectEqual(@as(usize, 2), model.agentBlocks().len);
     try testing.expect(model.agentBlocks()[0].kind == .contract);
+    try testing.expect(model.agentBlocks()[0].isSessionHeaderBlock());
     try testing.expect(model.agentBlocks()[1].kind == .human_shell);
+    try testing.expect(model.agentBlocks()[1].isTimelineBlock());
     try testing.expect(std.mem.indexOf(u8, model.agentBlocks()[0].content(), "Implement the accepted ADRs") != null);
     try testing.expect(std.mem.indexOf(u8, model.agentBlocks()[1].content(), "[REDACTED]") != null);
 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const tree = try buildTree(arena_state.allocator(), &model);
+    try testing.expect(findByLabel(tree.root, "Agent session header") != null);
+    try testing.expectEqual(@as(usize, 1), main.agentTimelineOptions(&model).item_count);
     try testing.expect(findByLabel(tree.root, "Task Contract") != null);
     try testing.expect(findByLabel(tree.root, "Human shell command") != null);
 }
@@ -949,7 +965,7 @@ test "reviewed Tier 2 workspace edits expose a compact exact approval" {
     try testing.expect(approval.isWorkspaceReview());
     try testing.expectEqualStrings("Apply 1 reviewed Tier 2 file: src/main.rs", approval.content());
     const options = main.agentTimelineOptions(&model);
-    try testing.expect(options.extent_estimate.?(options.extent_context, 1) < 180);
+    try testing.expectEqual(@as(usize, 1), options.item_count);
 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -1086,8 +1102,7 @@ test "resolved Agent approval names Allow once explicitly" {
     try testing.expectEqualStrings("allowed once", approval.decisionLabel());
     try testing.expect(!approval.canAllowOnce());
     const timeline_options = main.agentTimelineOptions(&model);
-    const collapsed_extent = timeline_options.extent_estimate.?(timeline_options.extent_context, 1);
-    try testing.expect(collapsed_extent <= 30);
+    try testing.expectEqual(@as(usize, 1), timeline_options.item_count);
 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -1099,8 +1114,6 @@ test "resolved Agent approval names Allow once explicitly" {
 
     main.update(&model, tree.msgForPointer(disclosure.id, .up).?, &fx);
     try testing.expect(model.agentBlocks()[1].expanded);
-    const expanded_extent = timeline_options.extent_estimate.?(timeline_options.extent_context, 1);
-    try testing.expect(expanded_extent > collapsed_extent);
     arena_state.deinit();
     arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     tree = try buildTree(arena_state.allocator(), &model);
