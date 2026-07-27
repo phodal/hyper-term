@@ -1100,11 +1100,16 @@ fn projectApprovalDetail(view: *AgentBlockView, block: AgentBlockWire) void {
     } else if (std.mem.eql(u8, action.type, "mcp_tool")) {
         const server = action.server_id orelse return;
         const tool = action.tool_name orelse return;
+        const runtime_identity_digest = action.runtime_identity_digest orelse return;
+        const catalog_digest = action.catalog_digest orelse return;
+        const tool_contract_digest = action.tool_contract_digest orelse return;
         const arguments_digest = action.arguments_digest orelse return;
-        if (!isContextDigest(arguments_digest)) return;
+        if (server.len == 0 or tool.len == 0 or !isContextDigest(runtime_identity_digest) or
+            !isContextDigest(catalog_digest) or !isContextDigest(tool_contract_digest) or
+            !isContextDigest(arguments_digest)) return;
         writer.print(
-            "MCP server: {s}\nTool: {s}\nArguments SHA-256: {s}\nArgument values are not retained in this approval record.",
-            .{ server, tool, arguments_digest },
+            "MCP server: {s}\nTool: {s}\nRuntime identity SHA-256: {s}\nCatalog SHA-256: {s}\nTool contract SHA-256: {s}\nArguments SHA-256: {s}\nArgument values are not retained in this approval record.",
+            .{ server, tool, runtime_identity_digest, catalog_digest, tool_contract_digest, arguments_digest },
         ) catch return;
     } else if (std.mem.eql(u8, action.type, "brokered_mcp_tool")) {
         const server = action.server_id orelse return;
@@ -1133,10 +1138,12 @@ fn projectApprovalDetail(view: *AgentBlockView, block: AgentBlockWire) void {
         const executable = action.executable orelse return;
         const executable_digest = action.executable_sha256 orelse return;
         const arguments_digest = action.arguments_digest orelse return;
-        if (!isContextDigest(executable_digest) or !isContextDigest(arguments_digest)) return;
+        const sandbox_profile_digest = action.sandbox_profile_digest orelse return;
+        if (server.len == 0 or executable.len == 0 or !isContextDigest(executable_digest) or
+            !isContextDigest(arguments_digest) or !isContextDigest(sandbox_profile_digest)) return;
         writer.print(
-            "MCP server: {s}\nExecutable: {s}\nExecutable SHA-256: {s}\nArguments: {d} item(s) · SHA-256 {s}\nWorking directory: {s}",
-            .{ server, executable, executable_digest, action.argument_count orelse return, arguments_digest, action.working_directory orelse "inherited" },
+            "MCP server: {s}\nExecutable: {s}\nExecutable SHA-256: {s}\nArguments: {d} item(s) · SHA-256 {s}\nWorking directory: {s}\nSandbox profile SHA-256: {s}",
+            .{ server, executable, executable_digest, action.argument_count orelse return, arguments_digest, action.working_directory orelse "inherited", sandbox_profile_digest },
         ) catch return;
     } else if (std.mem.eql(u8, action.type, "remote_mcp_connect")) {
         const server = action.server_id orelse return;
@@ -1166,11 +1173,16 @@ fn projectApprovalDetail(view: *AgentBlockView, block: AgentBlockWire) void {
         const server = action.server_id orelse return;
         const endpoint_digest = action.endpoint_identity_digest orelse return;
         const tool = action.tool_name orelse return;
+        const runtime_identity_digest = action.runtime_identity_digest orelse return;
+        const catalog_digest = action.catalog_digest orelse return;
+        const tool_contract_digest = action.tool_contract_digest orelse return;
         const arguments_digest = action.arguments_digest orelse return;
-        if (!isContextDigest(endpoint_digest) or !isContextDigest(arguments_digest)) return;
+        if (server.len == 0 or tool.len == 0 or !isContextDigest(endpoint_digest) or
+            !isContextDigest(runtime_identity_digest) or !isContextDigest(catalog_digest) or
+            !isContextDigest(tool_contract_digest) or !isContextDigest(arguments_digest)) return;
         writer.print(
-            "Remote MCP server: {s}\nEndpoint identity SHA-256: {s}\nTool: {s}\nArguments SHA-256: {s}\nThe remote effect is opaque and will not be retried automatically.",
-            .{ server, endpoint_digest, tool, arguments_digest },
+            "Remote MCP server: {s}\nEndpoint identity SHA-256: {s}\nTool: {s}\nRuntime identity SHA-256: {s}\nCatalog SHA-256: {s}\nTool contract SHA-256: {s}\nArguments SHA-256: {s}\nThe remote effect is opaque and will not be retried automatically.",
+            .{ server, endpoint_digest, tool, runtime_identity_digest, catalog_digest, tool_contract_digest, arguments_digest },
         ) catch return;
     } else if (std.mem.eql(u8, action.type, "provider_permission")) {
         const method = action.method orelse return;
@@ -1257,6 +1269,7 @@ fn operationKindLabel(value: ?std.json.Value) []const u8 {
     if (std.mem.eql(u8, raw, "codex_shell")) return "Codex shell request";
     if (std.mem.eql(u8, raw, "file_edit")) return "Workspace edit";
     if (std.mem.eql(u8, raw, "agent_tool")) return "Agent tool";
+    if (std.mem.eql(u8, raw, "mcp_server_launch")) return "Local MCP server launch";
     if (std.mem.eql(u8, raw, "mcp_tool")) return "MCP tool";
     if (std.mem.eql(u8, raw, "remote_mcp_connect")) return "Remote MCP connection";
     if (std.mem.eql(u8, raw, "remote_mcp_tool")) return "Remote MCP tool";

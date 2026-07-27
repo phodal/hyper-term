@@ -773,6 +773,83 @@ test "brokered MCP approvals show canonical arguments and expose exact Allow onc
     );
 }
 
+test "local MCP server launch approvals expose the reviewed sandbox boundary" {
+    const agent_url = "http://127.0.0.1:55321/?token=abcdef0123456789abcdef0123456789";
+    var model = main.initialModelWithServices("", agent_url);
+    var fx = main.Effects.init(testing.allocator);
+    defer fx.deinit();
+    fx.executor = .fake;
+
+    main.update(&model, .choose_agent, &fx);
+    model.session_slots[1].agent_connection = .ready;
+    model.agent_snapshot_in_flight_session_id = 2;
+    main.update(&model, .{ .agent_snapshot_received = .{
+        .key = main.agent_snapshot_effect_key_base + 2,
+        .status = 200,
+        .body =
+        \\{"status":"waiting_approval","pending_operation_id":"34343434-3434-4434-8434-343434343434","document":{"blocks":[
+        \\  {"block_id":"00000000-0000-4000-8000-000000000091","block_revision":1,"kind":"operation","trust_class":"trusted_chrome","payload":{"type":"operation","operation_id":"34343434-3434-4434-8434-343434343434","kind":"mcp_server_launch","summary":"Start reviewed local MCP server files","risk":"external_effect","state":"waiting_human"}},
+        \\  {"block_id":"00000000-0000-4000-8000-000000000092","block_revision":1,"kind":"approval","trust_class":"trusted_chrome","payload":{"type":"approval","operation_id":"34343434-3434-4434-8434-343434343434","operation_revision":1,"approval":{"detail":{"schema_version":1,"operation_id":"34343434-3434-4434-8434-343434343434","operation_revision":1,"action_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","action":{"type":"mcp_server_launch","server_id":"files","executable":"/usr/local/bin/files-mcp","executable_sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","argument_count":2,"arguments_digest":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","working_directory":"/workspace","sandbox_profile_digest":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"},"risk":"external_effect","effective_capabilities":["mcp.server.launch"],"opaque_effect":false},"detail_digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"prompt":"Allow this exact operation once?","options":["allow_once","reject_once","cancelled"],"decision":null}}
+        \\]}}
+        ,
+    } }, &fx);
+
+    const approval = &model.agentBlocks()[1];
+    try testing.expect(approval.isLocalMcpLaunchReview());
+    try testing.expect(approval.canAllowOnce());
+    try testing.expectEqualStrings("Local MCP server launch", approval.operationKindLabel());
+    try testing.expect(std.mem.indexOf(u8, approval.approvalDetail(), "Sandbox profile SHA-256") != null);
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const tree = try buildTree(arena_state.allocator(), &model);
+    try testing.expect(containsText(tree.root, "Reviewed local MCP process · sandbox profile checked"));
+    try testing.expect(findByText(tree.root, .button, "Allow once") != null);
+}
+
+test "local MCP tool approvals require and expose bound runtime identity" {
+    const agent_url = "http://127.0.0.1:55321/?token=abcdef0123456789abcdef0123456789";
+    var model = main.initialModelWithServices("", agent_url);
+    var fx = main.Effects.init(testing.allocator);
+    defer fx.deinit();
+    fx.executor = .fake;
+
+    main.update(&model, .choose_agent, &fx);
+    model.session_slots[1].agent_connection = .ready;
+    model.agent_snapshot_in_flight_session_id = 2;
+    main.update(&model, .{ .agent_snapshot_received = .{
+        .key = main.agent_snapshot_effect_key_base + 2,
+        .status = 200,
+        .body =
+        \\{"status":"waiting_approval","pending_operation_id":"35353535-3535-4535-8535-353535353535","document":{"blocks":[
+        \\  {"block_id":"00000000-0000-4000-8000-000000000093","block_revision":1,"kind":"operation","trust_class":"trusted_chrome","payload":{"type":"operation","operation_id":"35353535-3535-4535-8535-353535353535","kind":"mcp_tool","summary":"Call the reviewed local MCP tool","risk":"external_effect","state":"waiting_human"}},
+        \\  {"block_id":"00000000-0000-4000-8000-000000000094","block_revision":1,"kind":"approval","trust_class":"trusted_chrome","payload":{"type":"approval","operation_id":"35353535-3535-4535-8535-353535353535","operation_revision":1,"approval":{"detail":{"schema_version":1,"operation_id":"35353535-3535-4535-8535-353535353535","operation_revision":1,"action_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","action":{"type":"mcp_tool","server_id":"files","tool_name":"read_file","runtime_identity_digest":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","catalog_digest":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","tool_contract_digest":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","arguments_digest":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"},"risk":"external_effect","effective_capabilities":["mcp.tool"],"opaque_effect":false},"detail_digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"prompt":"Allow this exact operation once?","options":["allow_once","reject_once","cancelled"],"decision":null}}
+        \\]}}
+        ,
+    } }, &fx);
+
+    const approval = &model.agentBlocks()[1];
+    try testing.expect(approval.isLocalMcpReview());
+    try testing.expect(approval.canAllowOnce());
+    try testing.expect(std.mem.indexOf(u8, approval.approvalDetail(), "Runtime identity SHA-256") != null);
+    try testing.expect(std.mem.indexOf(u8, approval.approvalDetail(), "Catalog SHA-256") != null);
+    try testing.expect(std.mem.indexOf(u8, approval.approvalDetail(), "Tool contract SHA-256") != null);
+
+    model.agent_snapshot_in_flight_session_id = 2;
+    main.update(&model, .{ .agent_snapshot_received = .{
+        .key = main.agent_snapshot_effect_key_base + 2,
+        .status = 200,
+        .body =
+        \\{"status":"waiting_approval","pending_operation_id":"35353535-3535-4535-8535-353535353535","document":{"blocks":[
+        \\  {"block_id":"00000000-0000-4000-8000-000000000093","block_revision":1,"kind":"operation","trust_class":"trusted_chrome","payload":{"type":"operation","operation_id":"35353535-3535-4535-8535-353535353535","kind":"mcp_tool","summary":"Call the reviewed local MCP tool","risk":"external_effect","state":"waiting_human"}},
+        \\  {"block_id":"00000000-0000-4000-8000-000000000094","block_revision":1,"kind":"approval","trust_class":"trusted_chrome","payload":{"type":"approval","operation_id":"35353535-3535-4535-8535-353535353535","operation_revision":1,"approval":{"detail":{"schema_version":1,"operation_id":"35353535-3535-4535-8535-353535353535","operation_revision":1,"action_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","action":{"type":"mcp_tool","server_id":"files","tool_name":"read_file","runtime_identity_digest":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","catalog_digest":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","arguments_digest":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"},"risk":"external_effect","effective_capabilities":["mcp.tool"],"opaque_effect":false},"detail_digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"prompt":"Allow this exact operation once?","options":["allow_once","reject_once","cancelled"],"decision":null}}
+        \\]}}
+        ,
+    } }, &fx);
+    try testing.expect(!model.agentBlocks()[1].approval_detail_valid);
+    try testing.expect(!model.agentBlocks()[1].canAllowOnce());
+}
+
 test "remote MCP approval exposes endpoint OAuth scope and opaque boundary" {
     const terminal_url = "http://127.0.0.1:47437/?token=0123456789abcdef0123456789abcdef";
     const agent_url = "http://127.0.0.1:55321/?token=abcdef0123456789abcdef0123456789";
@@ -806,6 +883,35 @@ test "remote MCP approval exposes endpoint OAuth scope and opaque boundary" {
     try testing.expect(containsText(tree.root, "Scopes: tools.call"));
     try testing.expect(containsText(tree.root, "Budgets: 8 tool calls"));
     try testing.expect(containsText(tree.root, "redirects and transparent retries are disabled"));
+}
+
+test "remote MCP tool approvals expose bound endpoint runtime and contract identities" {
+    const agent_url = "http://127.0.0.1:55321/?token=abcdef0123456789abcdef0123456789";
+    var model = main.initialModelWithServices("", agent_url);
+    var fx = main.Effects.init(testing.allocator);
+    defer fx.deinit();
+    fx.executor = .fake;
+
+    main.update(&model, .choose_agent, &fx);
+    model.session_slots[1].agent_connection = .ready;
+    model.agent_snapshot_in_flight_session_id = 2;
+    main.update(&model, .{ .agent_snapshot_received = .{
+        .key = main.agent_snapshot_effect_key_base + 2,
+        .status = 200,
+        .body =
+        \\{"status":"waiting_approval","pending_operation_id":"36363636-3636-4636-8636-363636363636","document":{"blocks":[
+        \\  {"block_id":"00000000-0000-4000-8000-000000000095","block_revision":1,"kind":"operation","trust_class":"trusted_chrome","payload":{"type":"operation","operation_id":"36363636-3636-4636-8636-363636363636","kind":"remote_mcp_tool","summary":"Call the reviewed remote MCP tool","risk":"external_effect","state":"waiting_human"}},
+        \\  {"block_id":"00000000-0000-4000-8000-000000000096","block_revision":1,"kind":"approval","trust_class":"trusted_chrome","payload":{"type":"approval","operation_id":"36363636-3636-4636-8636-363636363636","operation_revision":1,"approval":{"detail":{"schema_version":1,"operation_id":"36363636-3636-4636-8636-363636363636","operation_revision":1,"action_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","action":{"type":"remote_mcp_tool","server_id":"docs","endpoint_identity_digest":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","tool_name":"search","runtime_identity_digest":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","catalog_digest":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","tool_contract_digest":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff","arguments_digest":"1111111111111111111111111111111111111111111111111111111111111111"},"risk":"external_effect","effective_capabilities":["mcp.remote.tool"],"opaque_effect":false},"detail_digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"prompt":"Allow this exact operation once?","options":["allow_once","reject_once","cancelled"],"decision":null}}
+        \\]}}
+        ,
+    } }, &fx);
+
+    const approval = &model.agentBlocks()[1];
+    try testing.expect(approval.isRemoteMcpReview());
+    try testing.expect(approval.canAllowOnce());
+    try testing.expect(std.mem.indexOf(u8, approval.approvalDetail(), "Endpoint identity SHA-256") != null);
+    try testing.expect(std.mem.indexOf(u8, approval.approvalDetail(), "Runtime identity SHA-256") != null);
+    try testing.expect(std.mem.indexOf(u8, approval.approvalDetail(), "Tool contract SHA-256") != null);
 }
 
 test "reviewed Tier 2 workspace edits expose a compact exact approval" {

@@ -11,7 +11,7 @@ pub const max_operation_id_bytes: usize = 36;
 pub const max_operation_kind_bytes: usize = 96;
 pub const max_activity_title_bytes: usize = 512;
 pub const max_activity_meta_bytes: usize = 512;
-pub const max_approval_detail_bytes: usize = 512;
+pub const max_approval_detail_bytes: usize = 1024;
 pub const approval_detail_digest_bytes: usize = 64;
 pub const max_diff_files: usize = 8;
 pub const max_diff_path_bytes: usize = 256;
@@ -177,7 +177,9 @@ pub const BlockView = struct {
 
     pub fn canAllowOnce(block: *const BlockView) bool {
         return block.isApprovalPending() and block.allow_once_available and block.approval_detail_valid and
-            (block.isAgentProviderReview() or block.isBrokeredMcpReview() or block.isRemoteMcpReview() or block.isWorkspaceReview() or block.isTier2TerminalReview());
+            (block.isAgentProviderReview() or block.isBrokeredMcpReview() or block.isLocalMcpReview() or
+                block.isLocalMcpLaunchReview() or block.isRemoteMcpReview() or block.isWorkspaceReview() or
+                block.isTier2TerminalReview());
     }
 
     pub fn isAgentProviderReview(block: *const BlockView) bool {
@@ -187,6 +189,16 @@ pub const BlockView = struct {
     pub fn isBrokeredMcpReview(block: *const BlockView) bool {
         return block.risk == .read_only and
             std.mem.eql(u8, block.operationKindLabel(), "MCP tool");
+    }
+
+    pub fn isLocalMcpReview(block: *const BlockView) bool {
+        return block.risk == .external_effect and
+            std.mem.eql(u8, block.operationKindLabel(), "MCP tool");
+    }
+
+    pub fn isLocalMcpLaunchReview(block: *const BlockView) bool {
+        return block.risk == .external_effect and
+            std.mem.eql(u8, block.operationKindLabel(), "Local MCP server launch");
     }
 
     pub fn isRemoteMcpReview(block: *const BlockView) bool {
@@ -209,6 +221,8 @@ pub const BlockView = struct {
         if (block.isAgentProviderReview()) return "Bound provider request · digest checked · contained process";
         if (block.isWorkspaceReview()) return "Rust-verified Diff · durable apply";
         if (block.isBrokeredMcpReview()) return "Brokered read-only tool · receipt recorded";
+        if (block.isLocalMcpReview()) return "Bound local MCP runtime · tool contract checked";
+        if (block.isLocalMcpLaunchReview()) return "Reviewed local MCP process · sandbox profile checked";
         if (block.isRemoteMcpReview()) return "Reviewed remote boundary · no redirects or retries";
         if (block.isTier2TerminalReview()) return "Isolated Tier 2 command · no ordinary PTY access";
         return "Allow unavailable until Rust can enforce this effect.";
