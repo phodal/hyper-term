@@ -18,7 +18,7 @@ pub const max_diff_path_bytes: usize = 256;
 
 pub const MessageRole = enum { user, agent, system, thought };
 
-pub const BlockKind = enum { message, task, contract, human_shell, operation, approval, tool_call, plan, diagnostic };
+pub const BlockKind = enum { message, task, contract, human_shell, receipt, terminal, review, operation, approval, tool_call, plan, diagnostic };
 
 pub const ToolStatus = enum { pending, in_progress, completed, failed };
 
@@ -148,7 +148,10 @@ pub const BlockView = struct {
     }
 
     pub fn isEvidence(block: *const BlockView) bool {
-        return block.kind == .contract or block.kind == .human_shell;
+        return switch (block.kind) {
+            .contract, .human_shell, .receipt, .terminal, .review => true,
+            else => false,
+        };
     }
 
     pub fn activityTitle(block: *const BlockView) []const u8 {
@@ -319,7 +322,7 @@ pub fn matchesQuery(block: *const BlockView, query: []const u8) bool {
             containsAsciiInsensitive(block.operationId(), query) or
             containsAsciiInsensitive(block.riskLabel(), query) or
             containsAsciiInsensitive(block.stateLabel(), query)) return true,
-        .task, .contract, .human_shell, .diagnostic => if (containsAsciiInsensitive(block.activityTitle(), query) or
+        .task, .contract, .human_shell, .receipt, .terminal, .review, .diagnostic => if (containsAsciiInsensitive(block.activityTitle(), query) or
             containsAsciiInsensitive(block.activityMeta(), query)) return true,
     }
     for (block.diffFiles()) |*file| {

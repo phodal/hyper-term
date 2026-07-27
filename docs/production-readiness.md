@@ -159,25 +159,20 @@ and expansion state survive patches; Native frame budget holds.
 
 **Owner ADR:** supersede the virtualization section of ADR 0011.
 
-### P0.5 Five projected block kinds never render
+### P0.5 Projected block kinds require an explicit Native route (resolved)
 
-`renderableAgentBlock` (`apps/desktop/src/agent_projection.zig:519`) accepts
-only `message`, `agent_tool_call`, `agent_plan`, `operation`, and `approval`.
-The Rust projector emits `Task`, `Receipt`, `Terminal`, `Review`, and
-`Diagnostic` (`crates/hyper-term-core/src/projector.rs:63,252,313,423,440`).
-Those are dropped without a trace.
+The Native router now gives `Task`, `Receipt`, `Terminal`, and `Review`
+specialized bounded renderers. Authenticated human-shell terminal receipts use
+their existing evidence route. `Diagnostic`, malformed, trust-rejected, and
+unknown future blocks use the inert diagnostic fallback instead of disappearing.
 
-`Diagnostic` is the one that matters. ADR 0011 routes unsupported protocol
-items, malformed content, renderer failures, and compatibility warnings to
-`DiagnosticBlock`, and requires "a deterministic native text fallback" for every
-unsupported type. Today a protocol failure the kernel recorded is invisible to
-the person who needs to act on it. (`agent_diagnostic_*` in the Zig model is a
-separately generated client-side session diagnostic, not this projection.)
+The fallback is keyed by `block_id`, bounded to the Native block capacity, and
+exposes no actions. It keeps protocol failures visible without treating payload
+text as markup or commands. (`agent_diagnostic_*` in the Zig model remains a
+separate client-side session diagnostic.)
 
-**Do:** implement the deterministic native fallback renderer required by ADR
-0011 — a bounded text/JSON block keyed by `block_id` — and route every kind
-without a dedicated renderer through it. Decide explicitly whether `Receipt` and
-`Review` get first-class treatment or fall back.
+**Decision:** `Receipt`, ordinary agent `Terminal`, and `Review` receive
+first-class evidence renderers. Unsupported or invalid blocks use the fallback.
 
 **Exit:** a fixture that emits one of every `BlockKind` renders every block; a
 new protocol variant added to `BlockKind` fails a test until it has a renderer

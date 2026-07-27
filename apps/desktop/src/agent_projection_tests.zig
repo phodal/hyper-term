@@ -455,7 +455,7 @@ test "Agent system notices remain one line until explicitly expanded" {
     try testing.expect(containsText(tree.root, "Provider restored a bounded session notice."));
 }
 
-test "schema v4 session tasks use compact Native chrome while unsupported blocks remain inert diagnostics" {
+test "schema v4 known blocks use Native renderers while unsupported blocks remain inert diagnostics" {
     const agent_url = "http://127.0.0.1:55321/?token=abcdef0123456789abcdef0123456789";
     var model = main.initialModelWithServices("", agent_url);
     var fx = main.Effects.init(testing.allocator);
@@ -471,10 +471,10 @@ test "schema v4 session tasks use compact Native chrome while unsupported blocks
         .body =
         \\{"status":"completed","document":{"revision":8,"blocks":[
         \\  {"schema_version":4,"block_id":"00000000-0000-4000-8000-000000000071","block_revision":1,"kind":"task","render_slot":"session_header","trust_class":"trusted_chrome","lifecycle":"running","attention":"none","payload":{"type":"task","title":"codex-acp Agent session 9"}},
-        \\  {"schema_version":3,"block_id":"00000000-0000-4000-8000-000000000072","block_revision":2,"kind":"receipt","render_slot":"timeline","trust_class":"trusted_chrome","lifecycle":"succeeded","attention":"none","payload":{"type":"operation_receipt","executor":"hyper-term-daemon","succeeded":true,"outcome":"succeeded","summary":"Receipt evidence"}},
-        \\  {"schema_version":3,"block_id":"00000000-0000-4000-8000-000000000073","block_revision":3,"kind":"terminal","render_slot":"timeline","trust_class":"trusted_chrome","lifecycle":"running","attention":"none","payload":{"type":"terminal","terminal_id":"77777777-7777-4777-8777-777777777777","command":"cargo test","byte_count":4096}},
-        \\  {"schema_version":3,"block_id":"00000000-0000-4000-8000-000000000074","block_revision":1,"kind":"review","render_slot":"attention","trust_class":"trusted_chrome","lifecycle":"succeeded","attention":"review_ready","payload":{"type":"review","summary":"Review is ready"}},
-        \\  {"schema_version":3,"block_id":"00000000-0000-4000-8000-000000000075","block_revision":1,"kind":"diagnostic","render_slot":"attention","trust_class":"trusted_chrome","lifecycle":"failed","attention":"failed","payload":{"type":"diagnostic","code":"daemon_protocol","message":"Projection mismatch"}},
+        \\  {"schema_version":4,"block_id":"00000000-0000-4000-8000-000000000072","block_revision":2,"kind":"receipt","render_slot":"timeline","trust_class":"trusted_chrome","lifecycle":"succeeded","attention":"none","payload":{"type":"operation_receipt","operation_id":"88888888-8888-4888-8888-888888888888","operation_revision":2,"executor":"hyper-term-daemon","succeeded":true,"outcome":"succeeded","summary":"Receipt evidence","result_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+        \\  {"schema_version":4,"block_id":"00000000-0000-4000-8000-000000000073","block_revision":3,"kind":"terminal","render_slot":"timeline","trust_class":"trusted_chrome","lifecycle":"running","attention":"none","payload":{"type":"terminal","terminal_id":"77777777-7777-4777-8777-777777777777","command":"cargo test","byte_count":4096}},
+        \\  {"schema_version":4,"block_id":"00000000-0000-4000-8000-000000000074","block_revision":1,"kind":"review","render_slot":"attention","trust_class":"trusted_chrome","lifecycle":"succeeded","attention":"review_ready","payload":{"type":"review","summary":"Review is ready"}},
+        \\  {"schema_version":4,"block_id":"00000000-0000-4000-8000-000000000075","block_revision":1,"kind":"diagnostic","render_slot":"attention","trust_class":"trusted_chrome","lifecycle":"failed","attention":"failed","payload":{"type":"diagnostic","code":"daemon_protocol","message":"Projection mismatch"}},
         \\  {"schema_version":99,"block_id":"00000000-0000-4000-8000-000000000076","block_revision":1,"kind":"future_kind","render_slot":"timeline","trust_class":"untrusted_content","lifecycle":"draft","attention":"none","payload":{"type":"future_payload"}}
         \\]}}
         ,
@@ -484,12 +484,16 @@ test "schema v4 session tasks use compact Native chrome while unsupported blocks
     try testing.expect(model.agentBlocks()[0].isTask());
     try testing.expectEqualStrings("codex-acp Agent session 9", model.agentBlocks()[0].content());
     try testing.expectEqualStrings("running", model.agentBlocks()[0].activityMeta());
-    for (model.agentBlocks()[1..]) |*block| {
+    try testing.expect(model.agentBlocks()[1].kind == .receipt);
+    try testing.expect(model.agentBlocks()[2].kind == .terminal);
+    try testing.expect(model.agentBlocks()[3].kind == .review);
+    for (model.agentBlocks()[4..]) |*block| {
         try testing.expect(block.isDiagnostic());
         try testing.expect(std.mem.indexOf(u8, block.content(), "exposes no actions") != null);
     }
     try testing.expect(std.mem.indexOf(u8, model.agentBlocks()[1].content(), "Receipt evidence") != null);
-    try testing.expect(std.mem.indexOf(u8, model.agentBlocks()[2].content(), "terminal_id:") != null);
+    try testing.expect(std.mem.indexOf(u8, model.agentBlocks()[1].content(), "executor: hyper-term-daemon") != null);
+    try testing.expect(std.mem.indexOf(u8, model.agentBlocks()[2].content(), "terminal:") != null);
     try testing.expect(std.mem.indexOf(u8, model.agentBlocks()[3].content(), "Review is ready") != null);
     try testing.expect(std.mem.indexOf(u8, model.agentBlocks()[4].content(), "daemon_protocol") != null);
     try testing.expect(std.mem.indexOf(u8, model.agentBlocks()[5].content(), "schema_version: 99") != null);
@@ -498,6 +502,9 @@ test "schema v4 session tasks use compact Native chrome while unsupported blocks
     defer arena_state.deinit();
     const tree = try buildTree(arena_state.allocator(), &model);
     try testing.expect(findByLabel(tree.root, "codex-acp Agent session 9") != null);
+    try testing.expect(findByLabel(tree.root, "Operation receipt") != null);
+    try testing.expect(findByLabel(tree.root, "Agent terminal") != null);
+    try testing.expect(findByLabel(tree.root, "Review ready") != null);
     try testing.expect(findByLabel(tree.root, "Agent protocol diagnostic") != null);
     try testing.expect(containsText(tree.root, "Projection mismatch"));
     try testing.expect(containsText(tree.root, "future_kind"));

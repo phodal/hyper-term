@@ -45,14 +45,14 @@ variable-height 100,000-block virtualizer are future work. Until they ship, the
 old 100,000-block gate in ADR 0011 does not apply to the Native product.
 
 Native rendering uses a compile-time router rather than a dynamically
-registered renderer interface. Known task, message, operation, approval, Agent
-tool, and plan blocks keep their specialized projections. The session-header
-task is a compact Native chrome row instead of transcript prose. Artifact blocks
-use the isolated WebView path. Every other valid, malformed, trust-rejected, or
-future block is projected into an inert native diagnostic card that shows bounded
-identity and typed metadata. The card exposes no action and never interprets
-payload text as markup or a command. Only deliberately empty Agent plans and
-empty-after-filter Agent messages may be hidden.
+registered renderer interface. Known task, message, operation, approval,
+receipt, terminal, review, Agent tool, and plan blocks keep specialized
+projections. The session-header task is a compact Native chrome row instead of
+transcript prose. Artifact blocks use the isolated WebView path. Every malformed,
+trust-rejected, or future block is projected into an inert native diagnostic card
+that shows bounded identity and typed metadata. The card exposes no action and
+never interprets payload text as markup or a command. Only deliberately empty
+Agent plans and empty-after-filter Agent messages may be hidden.
 
 ## Consequences
 
@@ -68,8 +68,8 @@ empty-after-filter Agent messages may be hidden.
 
 ## Validation
 
-- Native projection fixtures prove the compact schema-v4 `Task` renderer, and
-  include `Receipt`, `Terminal`, `Review`, `Diagnostic`, trust-rejected content,
-  and an unknown future kind to prove a visible inert fallback.
+- Native projection fixtures prove specialized schema-v4 `Task`, `Receipt`,
+  `Terminal`, and `Review` renderers, and include `Diagnostic`, trust-rejected
+  content, and an unknown future kind to prove a visible inert fallback.
 - Empty Agent plan/message filtering remains explicit and tested.
 - Block schema drift is checked mechanically by `deno task check:adr`.

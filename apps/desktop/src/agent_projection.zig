@@ -456,6 +456,12 @@ fn projectAgentBlocks(model: *Model, blocks: []const AgentBlockWire) void {
             projectTaskContractBlock(view, block);
         } else if (renderableAgentBlock(block) and std.mem.eql(u8, block.payload.type, "human_shell_command")) {
             projectHumanShellBlock(view, block);
+        } else if (renderableAgentBlock(block) and std.mem.eql(u8, block.kind, "receipt")) {
+            projectReceiptBlock(view, block);
+        } else if (renderableAgentBlock(block) and std.mem.eql(u8, block.kind, "terminal")) {
+            projectTerminalBlock(view, block);
+        } else if (renderableAgentBlock(block) and std.mem.eql(u8, block.kind, "review")) {
+            projectReviewBlock(view, block);
         } else if (renderableAgentBlock(block) and std.mem.eql(u8, block.kind, "agent_tool_call")) {
             appendAgentToolCall(view, block.payload.call.?);
         } else {
@@ -501,6 +507,41 @@ fn projectHumanShellBlock(view: *AgentBlockView, block: AgentBlockWire) void {
     appendActivitySlice(view, receipt.command);
     appendActivityFmt(view, "\n\ncwd: {s}\ncommand digest: {s}", .{ receipt.cwd, receipt.command_digest[0..12] });
     if (receipt.exit_code) |exit_code| appendActivityFmt(view, "\nexit: {d}", .{exit_code});
+}
+
+fn projectReceiptBlock(view: *AgentBlockView, block: AgentBlockWire) void {
+    view.kind = .receipt;
+    view.role = .system;
+    copyActivityTitle(view, "Operation receipt");
+    copyActivityMeta(view, block.payload.outcome orelse block.lifecycle orelse "completed");
+    copyAgentBlockContent(view, block.payload.summary.?);
+    appendActivityFmt(view, "\n\nexecutor: {s}\noperation: {s}\nrevision: {d}", .{
+        block.payload.executor.?,
+        block.payload.operation_id.?,
+        block.payload.operation_revision.?,
+    });
+    if (block.payload.result_digest) |digest| appendActivityFmt(view, "\nresult digest: {s}", .{digest[0..12]});
+}
+
+fn projectTerminalBlock(view: *AgentBlockView, block: AgentBlockWire) void {
+    view.kind = .terminal;
+    view.role = .system;
+    copyActivityTitle(view, "Agent terminal");
+    copyActivityMeta(view, block.lifecycle orelse "running");
+    copyAgentBlockContent(view, block.payload.command.?);
+    appendActivityFmt(view, "\n\nterminal: {s}\noutput: {d} bytes", .{
+        block.payload.terminal_id.?,
+        block.payload.byte_count.?,
+    });
+    if (block.payload.exit_code) |exit_code| appendActivityFmt(view, "\nexit: {d}", .{exit_code});
+}
+
+fn projectReviewBlock(view: *AgentBlockView, block: AgentBlockWire) void {
+    view.kind = .review;
+    view.role = .system;
+    copyActivityTitle(view, "Review ready");
+    copyActivityMeta(view, block.lifecycle orelse "ready");
+    copyAgentBlockContent(view, block.payload.summary.?);
 }
 
 fn projectDiagnosticFallback(view: *AgentBlockView, block: AgentBlockWire) void {
@@ -636,6 +677,31 @@ fn renderableAgentBlock(block: AgentBlockWire) bool {
         return block.payload.receipt != null and
             block.payload.receipt.?.command.len > 0 and
             isSha256(block.payload.receipt.?.command_digest);
+    }
+    if (std.mem.eql(u8, block.kind, "receipt")) {
+        return block.schema_version == 4 and
+            std.mem.eql(u8, block.payload.type, "operation_receipt") and
+            block.trust_class != null and std.mem.eql(u8, block.trust_class.?, "trusted_chrome") and
+            block.payload.operation_id != null and validOperationId(block.payload.operation_id.?) and
+            block.payload.operation_revision != null and block.payload.operation_revision.? > 0 and
+            block.payload.executor != null and block.payload.executor.?.len > 0 and
+            block.payload.succeeded != null and block.payload.summary != null and block.payload.summary.?.len > 0 and
+            (block.payload.result_digest == null or isSha256(block.payload.result_digest.?));
+    }
+    if (std.mem.eql(u8, block.kind, "terminal")) {
+        return block.schema_version == 4 and
+            std.mem.eql(u8, block.payload.type, "terminal") and
+            block.trust_class != null and std.mem.eql(u8, block.trust_class.?, "trusted_chrome") and
+            block.payload.terminal_id != null and validOperationId(block.payload.terminal_id.?) and
+            block.payload.command != null and block.payload.command.?.len > 0 and
+            block.payload.byte_count != null;
+    }
+    if (std.mem.eql(u8, block.kind, "review")) {
+        return block.schema_version == 4 and
+            std.mem.eql(u8, block.payload.type, "review") and
+            block.render_slot != null and std.mem.eql(u8, block.render_slot.?, "attention") and
+            block.trust_class != null and std.mem.eql(u8, block.trust_class.?, "trusted_chrome") and
+            block.payload.summary != null and block.payload.summary.?.len > 0;
     }
     const trusted = block.trust_class != null and
         std.mem.eql(u8, block.trust_class.?, "trusted_chrome");

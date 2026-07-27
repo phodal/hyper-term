@@ -76,7 +76,7 @@ pub fn DesktopView(
                 else
                     30,
                 .task => 34,
-                .contract, .human_shell, .diagnostic => 42 + @min(text_extent, agent_timeline_line_height * 8),
+                .contract, .human_shell, .receipt, .terminal, .review, .diagnostic => 42 + @min(text_extent, agent_timeline_line_height * 8),
             };
         }
 
@@ -502,7 +502,7 @@ pub fn DesktopView(
                 .tool_call, .plan => agentActivityNode(ui, block),
                 .operation => agentOperationNode(ui, block),
                 .approval => agentApprovalNode(ui, model, block),
-                .contract, .human_shell => agentEvidenceNode(ui, block),
+                .contract, .human_shell, .receipt, .terminal, .review => agentEvidenceNode(ui, block),
                 .diagnostic => agentDiagnosticNode(ui, block),
             };
         }
@@ -523,10 +523,12 @@ pub fn DesktopView(
         }
 
         fn agentEvidenceNode(ui: *Ui, block: anytype) Ui.Node {
-            const evidence_icon = if (block.kind == .contract)
-                ui.icon(.{ .width = 13, .height = 13, .style_tokens = .{ .foreground = .accent } }, "check-circle")
-            else
-                ui.icon(.{ .width = 13, .height = 13, .style_tokens = .{ .foreground = .accent } }, "terminal");
+            const evidence_icon = switch (block.kind) {
+                .contract, .review => ui.icon(.{ .width = 13, .height = 13, .style_tokens = .{ .foreground = .accent } }, "check-circle"),
+                .human_shell, .terminal => ui.icon(.{ .width = 13, .height = 13, .style_tokens = .{ .foreground = .accent } }, "terminal"),
+                .receipt => ui.icon(.{ .width = 13, .height = 13, .style_tokens = .{ .foreground = .accent } }, "file-text"),
+                else => ui.icon(.{ .width = 13, .height = 13, .style_tokens = .{ .foreground = .accent } }, "circle-dot"),
+            };
             return ui.el(.card, .{
                 .global_key = canvas.uiKey(block.id),
                 .semantics = .{ .label = block.activityTitle() },
