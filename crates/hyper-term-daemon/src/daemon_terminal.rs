@@ -133,6 +133,7 @@ impl DaemonState {
             },
         }) {
             let _ = session.close();
+            let _ = self.inner.terminals.forget(terminal_id);
             lock(&self.inner.terminal_contexts)?.remove(&terminal_id);
             lock(&self.inner.sandbox_executions)?.remove(&terminal_id);
             let _ = self.record_sandbox_receipt(
@@ -167,6 +168,7 @@ impl DaemonState {
             .spawn(move || daemon.monitor_terminal(session, subscription, terminal_id))
         {
             let _ = self.inner.terminals.close(terminal_id);
+            let _ = self.inner.terminals.forget(terminal_id);
             lock(&self.inner.terminal_contexts)?.remove(&terminal_id);
             lock(&self.inner.sandbox_executions)?.remove(&terminal_id);
             let _ = self.record(NewEvent {
@@ -360,6 +362,7 @@ impl DaemonState {
             .spawn(move || daemon.monitor_terminal(session, subscription, terminal_id))
         {
             let _ = self.inner.terminals.close(terminal_id);
+            let _ = self.inner.terminals.forget(terminal_id);
             lock(&self.inner.terminal_contexts)?.remove(&terminal_id);
             return Err(error.into());
         }
@@ -404,6 +407,7 @@ impl DaemonState {
             .spawn(move || daemon.monitor_terminal(session, subscription, terminal_id))
         {
             let _ = self.inner.terminals.close(terminal_id);
+            let _ = self.inner.terminals.forget(terminal_id);
             lock(&self.inner.terminal_contexts)?.remove(&terminal_id);
             lock(&self.inner.shell_recorders)?.remove(&terminal_id);
             return Err(error.into());
@@ -421,6 +425,17 @@ impl DaemonState {
             .terminals
             .get(terminal_id)?
             .subscribe(after_sequence))
+    }
+
+    pub fn terminal_working_directory(
+        &self,
+        terminal_id: TerminalId,
+    ) -> Result<Option<PathBuf>, DaemonError> {
+        Ok(self
+            .inner
+            .terminals
+            .get(terminal_id)?
+            .current_working_directory()?)
     }
 
     pub fn resize_terminal(
@@ -453,11 +468,26 @@ impl DaemonState {
 
     pub fn close_terminal(&self, terminal_id: TerminalId) -> Result<(), DaemonError> {
         let session = self.inner.terminals.get(terminal_id)?;
-        if session.snapshot().exit.is_some() {
+        if session.has_exited() {
             return Ok(());
         }
         lock(&self.inner.cancelled_terminals)?.insert(terminal_id);
         session.close()?;
+        Ok(())
+    }
+
+    /// Ends a terminal whose owning UI/session has also ended its reconnect
+    /// contract. Generic terminal close keeps replay available; this narrower
+    /// path drops only the supervisor's retained handle.
+    pub(crate) fn close_and_forget_terminal(
+        &self,
+        terminal_id: TerminalId,
+    ) -> Result<(), DaemonError> {
+        self.close_terminal(terminal_id)?;
+        self.inner.terminals.forget(terminal_id)?;
+        if let Ok(mut generations) = lock(&self.inner.lease_generations) {
+            generations.remove(&terminal_id);
+        }
         Ok(())
     }
 
@@ -514,10 +544,15 @@ impl DaemonState {
         client_id: ClientId,
         frame: TerminalInputFrame,
     ) -> Result<(), DaemonError> {
-        let leases = lock(&self.inner.input_leases)?;
-        let lease = leases
-            .get(&frame.terminal_id)
-            .ok_or(DaemonError::InputLeaseMissing(frame.terminal_id))?;
+        // Lease validation is the admission point for this already-received
+        // frame. Do not hold the global lease table while the per-terminal PTY
+        // writer may block; releasing a lease cannot revoke an admitted write.
+        let lease = {
+            let leases = lock(&self.inner.input_leases)?;
+            *leases
+                .get(&frame.terminal_id)
+                .ok_or(DaemonError::InputLeaseMissing(frame.terminal_id))?
+        };
         if lease.lease_id != frame.lease_id || lease.client_id != client_id {
             return Err(DaemonError::InputLeaseMismatch(frame.terminal_id));
         }

@@ -21,11 +21,14 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use futures_util::{SinkExt, StreamExt};
 use hyper_term_core::{TerminalEvent, TerminalReplay, TerminalSubscription};
+#[cfg(test)]
+use hyper_term_protocol::encode_terminal_web_binary;
 use hyper_term_protocol::{
     ClientId, InputLeaseId, MAX_TERMINAL_CWD_BYTES, MAX_TERMINAL_TITLE_BYTES,
-    TERMINAL_WEB_PROTOCOL_VERSION, TerminalAttachmentId, TerminalId, TerminalInputFrame,
-    TerminalSize, TerminalWebBinaryFrame, TerminalWebClientControl, TerminalWebServerControl,
-    decode_terminal_web_binary, encode_terminal_web_binary,
+    MAX_TERMINAL_WEB_PAYLOAD_BYTES, TERMINAL_WEB_PROTOCOL_VERSION, TerminalAttachmentId,
+    TerminalId, TerminalInputFrame, TerminalSize, TerminalWebBinaryFrame, TerminalWebClientControl,
+    TerminalWebServerControl, decode_terminal_web_binary, encode_terminal_web_output,
+    encode_terminal_web_snapshot,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -36,6 +39,8 @@ use uuid::Uuid;
 
 use crate::{DaemonError, DaemonState};
 
+mod session_runtime;
+
 const MIN_TOKEN_BYTES: usize = 32;
 const OUTBOUND_QUEUE_MESSAGES: usize = 256;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -44,6 +49,8 @@ const DESKTOP_WORKSPACE_VERSION: u16 = 1;
 const TERMINAL_METADATA_VERSION: u16 = 1;
 const MAX_DESKTOP_WORKSPACE_BYTES: usize = 4 * 1024;
 const MAX_DESKTOP_SESSIONS: usize = 8;
+const MAX_TERMINAL_SESSION_ID: u16 = 999;
+const TERMINAL_SESSION_SLOTS: usize = MAX_TERMINAL_SESSION_ID as usize + 1;
 pub const DESKTOP_WORKSPACE_STATE_FILE: &str = "desktop-workspace.json";
 const TERMINAL_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://127.0.0.1:* ws://[::1]:*; img-src 'self' data:; font-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
@@ -331,6 +338,7 @@ struct GatewayRuntime {
     origin: Arc<str>,
     default_cwd: Option<PathBuf>,
     attachments: Arc<Mutex<HashMap<TerminalAttachmentId, Attachment>>>,
+    session_operations: Arc<[Mutex<()>; TERMINAL_SESSION_SLOTS]>,
     desktop_workspace: DesktopWorkspaceStore,
 }
 
@@ -362,6 +370,7 @@ struct TerminalSessionMetadata {
 }
 
 struct ActiveAttachment {
+    session_id: u16,
     attachment_id: TerminalAttachmentId,
     connection_id: Uuid,
     terminal_id: TerminalId,
@@ -384,6 +393,8 @@ enum ConnectionError {
     AttachmentSessionMismatch,
     #[error("terminal desktop tab id {0} is invalid")]
     InvalidSessionId(u16),
+    #[error("terminal desktop tab {0} is unavailable for cwd inheritance")]
+    InheritedSessionUnavailable(u16),
     #[error("terminal input sequence {actual} does not match expected {expected}")]
     InputSequence { expected: u64, actual: u64 },
     #[error("terminal resize generation {actual} does not match expected {expected}")]
@@ -406,6 +417,7 @@ impl ConnectionError {
             Self::AttachmentBusy => "attachment_busy",
             Self::AttachmentSessionMismatch => "attachment_session",
             Self::InvalidSessionId(_) => "session_id",
+            Self::InheritedSessionUnavailable(_) => "inherit_session",
             Self::InputSequence { .. } => "input_sequence",
             Self::ResizeGeneration { .. } => "resize_generation",
             Self::InvalidMetadata => "metadata",
@@ -479,6 +491,7 @@ pub async fn spawn_terminal_gateway(
         origin: Arc::from(format!("http://{address}")),
         default_cwd: config.default_cwd,
         attachments: Arc::new(Mutex::new(HashMap::new())),
+        session_operations: Arc::new(std::array::from_fn(|_| Mutex::new(()))),
         desktop_workspace: desktop_workspace_store.clone(),
     };
     let router = Router::new()
@@ -677,7 +690,7 @@ async fn close_terminal_session(
             "terminal gateway token is invalid",
         );
     }
-    let Some(session_id @ 1..=999) = query.session_id else {
+    let Some(session_id @ 1..=MAX_TERMINAL_SESSION_ID) = query.session_id else {
         return status_response(StatusCode::BAD_REQUEST, "terminal session id is invalid");
     };
     match runtime.close_session(session_id) {
@@ -819,214 +832,6 @@ async fn receive_hello(
     Ok(control)
 }
 
-impl GatewayRuntime {
-    fn activate(
-        &self,
-        hello: TerminalWebClientControl,
-    ) -> Result<ActiveAttachment, ConnectionError> {
-        let TerminalWebClientControl::Hello {
-            session_id,
-            attachment_id,
-            size,
-            cwd,
-            ..
-        } = hello
-        else {
-            return Err(ConnectionError::HelloRequired);
-        };
-        size.validate()
-            .map_err(|message| ConnectionError::InvalidMessage(message.into()))?;
-        if !(1..=999).contains(&session_id) {
-            return Err(ConnectionError::InvalidSessionId(session_id));
-        }
-        let connection_id = Uuid::new_v4();
-        let mut attachments = lock(&self.attachments)?;
-        if let Some(attachment_id) = attachment_id
-            && let Some(attachment) = attachments.get_mut(&attachment_id)
-        {
-            if attachment.session_id != session_id {
-                return Err(ConnectionError::AttachmentSessionMismatch);
-            }
-            if attachment.active_connection.is_some() {
-                return Err(ConnectionError::AttachmentBusy);
-            }
-            let next_resize_generation = attachment.resize_generation + 1;
-            self.daemon
-                .resize_terminal(attachment.terminal_id, next_resize_generation, size)?;
-            let (lease_id, _) = self
-                .daemon
-                .acquire_input_lease(attachment.terminal_id, attachment.client_id)?;
-            attachment.resize_generation = next_resize_generation;
-            attachment.active_connection = Some(connection_id);
-            return Ok(ActiveAttachment {
-                attachment_id,
-                connection_id,
-                terminal_id: attachment.terminal_id,
-                client_id: attachment.client_id,
-                lease_id,
-                next_input_sequence: attachment.next_input_sequence,
-                resize_generation: attachment.resize_generation,
-                metadata_revision: attachment.metadata_revision,
-            });
-        }
-
-        let attachment_id = TerminalAttachmentId::new();
-        let terminal_id = self
-            .daemon
-            .open_user_shell(cwd.or_else(|| self.default_cwd.clone()), size)?;
-        let client_id = ClientId::new();
-        let (lease_id, _) = match self.daemon.acquire_input_lease(terminal_id, client_id) {
-            Ok(lease) => lease,
-            Err(error) => {
-                let _ = self.daemon.close_terminal(terminal_id);
-                return Err(error.into());
-            }
-        };
-        let attachment = Attachment {
-            session_id,
-            terminal_id,
-            client_id,
-            next_input_sequence: 1,
-            resize_generation: 0,
-            active_connection: Some(connection_id),
-            metadata_revision: 0,
-            title: None,
-            cwd: None,
-        };
-        attachments.insert(attachment_id, attachment.clone());
-        Ok(ActiveAttachment {
-            attachment_id,
-            connection_id,
-            terminal_id,
-            client_id,
-            lease_id,
-            next_input_sequence: attachment.next_input_sequence,
-            resize_generation: attachment.resize_generation,
-            metadata_revision: attachment.metadata_revision,
-        })
-    }
-
-    fn accept_metadata(
-        &self,
-        active: &ActiveAttachment,
-        revision: u64,
-        title: Option<String>,
-        cwd: Option<String>,
-    ) -> Result<(), ConnectionError> {
-        if revision == 0
-            || !valid_display_metadata(title.as_deref(), MAX_TERMINAL_TITLE_BYTES, false)
-            || !valid_display_metadata(cwd.as_deref(), MAX_TERMINAL_CWD_BYTES, true)
-        {
-            return Err(ConnectionError::InvalidMetadata);
-        }
-        let mut attachments = lock(&self.attachments)?;
-        let attachment = connected_attachment(&mut attachments, active)?;
-        if revision <= attachment.metadata_revision {
-            return Ok(());
-        }
-        attachment.metadata_revision = revision;
-        attachment.title = title;
-        attachment.cwd = cwd;
-        Ok(())
-    }
-
-    fn accept_input(
-        &self,
-        active: &ActiveAttachment,
-        sequence: u64,
-        bytes: Vec<u8>,
-    ) -> Result<(), ConnectionError> {
-        let mut attachments = lock(&self.attachments)?;
-        let attachment = connected_attachment(&mut attachments, active)?;
-        if sequence != attachment.next_input_sequence {
-            return Err(ConnectionError::InputSequence {
-                expected: attachment.next_input_sequence,
-                actual: sequence,
-            });
-        }
-        self.daemon.write_terminal_input(
-            active.client_id,
-            TerminalInputFrame {
-                terminal_id: active.terminal_id,
-                lease_id: active.lease_id,
-                sequence,
-                bytes,
-            },
-        )?;
-        attachment.next_input_sequence += 1;
-        Ok(())
-    }
-
-    fn accept_resize(
-        &self,
-        active: &ActiveAttachment,
-        generation: u64,
-        size: TerminalSize,
-    ) -> Result<(), ConnectionError> {
-        let mut attachments = lock(&self.attachments)?;
-        let attachment = connected_attachment(&mut attachments, active)?;
-        let expected = attachment.resize_generation + 1;
-        if generation != expected {
-            return Err(ConnectionError::ResizeGeneration {
-                expected,
-                actual: generation,
-            });
-        }
-        self.daemon
-            .resize_terminal(active.terminal_id, generation, size)?;
-        attachment.resize_generation = generation;
-        Ok(())
-    }
-
-    fn close_attachment(&self, active: &ActiveAttachment) -> Result<(), ConnectionError> {
-        self.daemon.close_terminal(active.terminal_id)?;
-        lock(&self.attachments)?.remove(&active.attachment_id);
-        Ok(())
-    }
-
-    fn close_session(&self, session_id: u16) -> Result<(), ConnectionError> {
-        let mut attachments = lock(&self.attachments)?;
-        let Some((attachment_id, terminal_id)) = attachments
-            .iter()
-            .find(|(_, attachment)| attachment.session_id == session_id)
-            .map(|(attachment_id, attachment)| (*attachment_id, attachment.terminal_id))
-        else {
-            return Ok(());
-        };
-        let result = self.daemon.close_terminal(terminal_id);
-        attachments.remove(&attachment_id);
-        result.map_err(ConnectionError::Daemon)
-    }
-
-    fn deactivate(&self, active: &ActiveAttachment) {
-        let _ =
-            self.daemon
-                .release_input_lease(active.terminal_id, active.lease_id, active.client_id);
-        if let Ok(mut attachments) = self.attachments.lock()
-            && let Some(attachment) = attachments.get_mut(&active.attachment_id)
-            && attachment.active_connection == Some(active.connection_id)
-        {
-            attachment.active_connection = None;
-        }
-    }
-}
-
-fn connected_attachment<'a>(
-    attachments: &'a mut HashMap<TerminalAttachmentId, Attachment>,
-    active: &ActiveAttachment,
-) -> Result<&'a mut Attachment, ConnectionError> {
-    let attachment = attachments
-        .get_mut(&active.attachment_id)
-        .ok_or(ConnectionError::AttachmentState)?;
-    if attachment.active_connection != Some(active.connection_id)
-        || attachment.terminal_id != active.terminal_id
-        || attachment.client_id != active.client_id
-    {
-        return Err(ConnectionError::AttachmentState);
-    }
-    Ok(attachment)
-}
-
 fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, ConnectionError> {
     mutex.lock().map_err(|_| ConnectionError::AttachmentState)
 }
@@ -1038,22 +843,20 @@ async fn send_replay(
     match &subscription.replay {
         TerminalReplay::Chunks(chunks) => {
             for chunk in chunks {
-                let encoded = encode_terminal_web_binary(&TerminalWebBinaryFrame::Output {
-                    sequence: chunk.sequence,
-                    bytes: chunk.bytes.to_vec(),
-                })
-                .expect("PTY chunks are bounded below the web transport limit");
+                let encoded = encode_terminal_web_output(chunk.sequence, &chunk.bytes)
+                    .expect("PTY chunks are bounded below the web transport limit");
                 socket.send(Message::Binary(encoded.into())).await?;
             }
         }
         TerminalReplay::SnapshotRequired(snapshot) => {
-            let encoded = encode_terminal_web_binary(&TerminalWebBinaryFrame::Snapshot {
-                base_sequence: snapshot.base_sequence,
-                next_sequence: snapshot.next_sequence,
-                total_bytes: snapshot.total_bytes,
-                bytes: snapshot.tail.clone(),
-            })
-            .expect("terminal snapshot tails are bounded below the web transport limit");
+            let tail = terminal_web_snapshot_tail(&snapshot.tail);
+            let encoded = encode_terminal_web_snapshot(
+                snapshot.base_sequence,
+                snapshot.next_sequence,
+                snapshot.total_bytes,
+                tail,
+            )
+            .expect("bounded terminal snapshot tail");
             socket.send(Message::Binary(encoded.into())).await?;
         }
     }
@@ -1069,11 +872,8 @@ fn spawn_output_pump(
         while !cancel.load(Ordering::Acquire) {
             match subscription.receiver.recv_timeout(SUBSCRIPTION_POLL) {
                 Ok(TerminalEvent::Output(chunk)) => {
-                    let encoded = encode_terminal_web_binary(&TerminalWebBinaryFrame::Output {
-                        sequence: chunk.sequence,
-                        bytes: chunk.bytes.to_vec(),
-                    })
-                    .expect("PTY chunks are bounded below the web transport limit");
+                    let encoded = encode_terminal_web_output(chunk.sequence, &chunk.bytes)
+                        .expect("PTY chunks are bounded below the web transport limit");
                     if outbound.blocking_send(Outbound::Binary(encoded)).is_err() {
                         break;
                     }
@@ -1097,10 +897,29 @@ fn spawn_output_pump(
                     ));
                 }
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                    // A full ordered subscriber queue is deliberately evicted
+                    // by hyper-term-core so the PTY reader never blocks. Make
+                    // that loss explicit to the browser and close the socket;
+                    // its next attachment replays from the last acknowledged
+                    // output sequence instead of remaining falsely Connected.
+                    let error = TerminalWebServerControl::Error {
+                        code: "output_lagged".into(),
+                        message:
+                            "Terminal output fell behind; reconnecting to replay missed output"
+                                .into(),
+                    };
+                    let _ = outbound.blocking_send(Outbound::Control(error));
+                    let _ = outbound.blocking_send(Outbound::End);
+                    break;
+                }
             }
         }
     })
+}
+
+fn terminal_web_snapshot_tail(tail: &[u8]) -> &[u8] {
+    &tail[tail.len().saturating_sub(MAX_TERMINAL_WEB_PAYLOAD_BYTES)..]
 }
 
 async fn write_socket(
@@ -1267,6 +1086,47 @@ mod tests {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tokio_tungstenite::tungstenite::http::HeaderValue;
 
+    #[test]
+    fn web_snapshot_tail_never_exceeds_the_transport_frame_limit() {
+        let tail = vec![7_u8; MAX_TERMINAL_WEB_PAYLOAD_BYTES * 2];
+        let bounded = terminal_web_snapshot_tail(&tail);
+        assert_eq!(bounded.len(), MAX_TERMINAL_WEB_PAYLOAD_BYTES);
+        assert_eq!(
+            bounded.as_ptr(),
+            tail[MAX_TERMINAL_WEB_PAYLOAD_BYTES..].as_ptr()
+        );
+    }
+
+    #[tokio::test]
+    async fn disconnected_output_subscription_forces_an_explicit_replay_reconnect() {
+        let (terminal_sender, terminal_receiver) = crossbeam_channel::bounded(1);
+        drop(terminal_sender);
+        let subscription = TerminalSubscription {
+            replay: TerminalReplay::Chunks(Vec::new()),
+            receiver: terminal_receiver,
+            exit: None,
+        };
+        let (outbound_sender, mut outbound_receiver) = mpsc::channel(4);
+        let task = spawn_output_pump(
+            subscription,
+            outbound_sender,
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let Some(Outbound::Control(TerminalWebServerControl::Error { code, message })) =
+            outbound_receiver.recv().await
+        else {
+            panic!("expected an output lag error");
+        };
+        assert_eq!(code, "output_lagged");
+        assert!(message.contains("replay"));
+        assert!(matches!(
+            outbound_receiver.recv().await,
+            Some(Outbound::End)
+        ));
+        task.await.expect("output pump");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn websocket_drives_the_real_user_shell_and_preserves_binary_output() {
         let temporary = tempfile::tempdir().expect("temporary directory");
@@ -1274,6 +1134,7 @@ mod tests {
         std::fs::create_dir(&assets).expect("create assets");
         std::fs::write(assets.join("index.html"), "terminal").expect("write asset");
         let daemon = DaemonState::open(temporary.path().join("state")).expect("daemon");
+        let daemon_probe = daemon.clone();
         let token = "0123456789abcdef0123456789abcdef".to_owned();
         let gateway = spawn_terminal_gateway(
             TerminalGatewayConfig {
@@ -1319,6 +1180,7 @@ mod tests {
                         pixel_height: 480,
                     },
                     cwd: None,
+                    inherit_session_id: None,
                 })
                 .expect("hello")
                 .into(),
@@ -1326,7 +1188,7 @@ mod tests {
             .await
             .expect("send hello");
 
-        let (active_attachment_id, next_input_sequence) = loop {
+        let (active_attachment_id, parent_terminal_id, next_input_sequence) = loop {
             let message = tokio::time::timeout(Duration::from_secs(5), socket.next())
                 .await
                 .expect("ready timeout")
@@ -1335,11 +1197,12 @@ mod tests {
             if let ClientMessage::Text(json) = message
                 && let TerminalWebServerControl::Ready {
                     attachment_id,
+                    terminal_id,
                     next_input_sequence,
                     ..
                 } = serde_json::from_str(&json).expect("ready control")
             {
-                break (attachment_id, next_input_sequence);
+                break (attachment_id, terminal_id, next_input_sequence);
             }
         };
         assert_ne!(active_attachment_id, stale_attachment_id);
@@ -1435,6 +1298,201 @@ mod tests {
             String::from_utf8_lossy(&transcript)
         );
 
+        socket
+            .close(None)
+            .await
+            .expect("disconnect parent terminal");
+        let reconnect_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let reconnected_next_input_sequence = 'reconnect: loop {
+            assert!(
+                std::time::Instant::now() < reconnect_deadline,
+                "terminal attachment did not become available for reconnect"
+            );
+            let mut reconnect_request =
+                format!("ws://{}/terminal?token={token}", gateway.address())
+                    .into_client_request()
+                    .expect("reconnect request");
+            reconnect_request
+                .headers_mut()
+                .insert("origin", HeaderValue::from_str(&origin).expect("origin"));
+            let (mut candidate, _) = connect_async(reconnect_request)
+                .await
+                .expect("reconnect terminal");
+            candidate
+                .send(ClientMessage::Text(
+                    serde_json::to_string(&TerminalWebClientControl::Hello {
+                        protocol_version: TERMINAL_WEB_PROTOCOL_VERSION,
+                        session_id: 7,
+                        attachment_id: Some(active_attachment_id),
+                        after_sequence: 0,
+                        size: TerminalSize::default(),
+                        cwd: None,
+                        inherit_session_id: None,
+                    })
+                    .expect("reconnect hello")
+                    .into(),
+                ))
+                .await
+                .expect("send reconnect hello");
+            let message = tokio::time::timeout(Duration::from_secs(2), candidate.next())
+                .await
+                .expect("reconnect response timeout")
+                .expect("reconnect response")
+                .expect("reconnect frame");
+            if let ClientMessage::Text(json) = message {
+                match serde_json::from_str::<TerminalWebServerControl>(&json)
+                    .expect("reconnect control")
+                {
+                    TerminalWebServerControl::Ready {
+                        attachment_id,
+                        terminal_id,
+                        next_input_sequence,
+                        ..
+                    } => {
+                        assert_eq!(attachment_id, active_attachment_id);
+                        assert_eq!(terminal_id, parent_terminal_id);
+                        socket = candidate;
+                        break 'reconnect next_input_sequence;
+                    }
+                    TerminalWebServerControl::Error { code, .. } if code == "attachment_busy" => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    control => panic!("unexpected reconnect control: {control:?}"),
+                }
+            }
+        };
+        assert_eq!(
+            reconnected_next_input_sequence,
+            next_input_sequence + 1,
+            "reconnect must preserve the authority-owned input sequence"
+        );
+
+        let inherited_directory = temporary.path().join("inherited-project");
+        std::fs::create_dir(&inherited_directory).expect("inherited directory");
+        socket
+            .send(ClientMessage::Binary(
+                encode_terminal_web_binary(&TerminalWebBinaryFrame::Input {
+                    sequence: reconnected_next_input_sequence,
+                    bytes: format!(
+                        "cd -- '{}' && printf '__HYPER_PARENT_CWD_READY__\\n'\n",
+                        inherited_directory.display()
+                    )
+                    .into_bytes(),
+                })
+                .expect("cwd input frame")
+                .into(),
+            ))
+            .await
+            .expect("change parent cwd");
+        let mut parent_transcript = Vec::new();
+        while !String::from_utf8_lossy(&parent_transcript).contains("__HYPER_PARENT_CWD_READY__") {
+            let message = tokio::time::timeout(Duration::from_secs(5), socket.next())
+                .await
+                .expect("parent cwd timeout")
+                .expect("parent cwd message")
+                .expect("parent cwd frame");
+            if let ClientMessage::Binary(bytes) = message
+                && let TerminalWebBinaryFrame::Output { bytes, .. }
+                | TerminalWebBinaryFrame::Snapshot { bytes, .. } =
+                    decode_terminal_web_binary(&bytes).expect("parent cwd output")
+            {
+                parent_transcript.extend(bytes);
+            }
+        }
+        let inherited_canonical = inherited_directory
+            .canonicalize()
+            .expect("canonical inherited directory");
+        let inherited_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if daemon_probe
+                .terminal_working_directory(parent_terminal_id)
+                .expect("query parent cwd")
+                .as_deref()
+                == Some(inherited_canonical.as_path())
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < inherited_deadline,
+                "parent terminal cwd did not update"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let mut inherited_request = format!("ws://{}/terminal?token={token}", gateway.address())
+            .into_client_request()
+            .expect("inherited request");
+        inherited_request
+            .headers_mut()
+            .insert("origin", HeaderValue::from_str(&origin).expect("origin"));
+        let (mut inherited_socket, _) = connect_async(inherited_request)
+            .await
+            .expect("connect inherited terminal");
+        inherited_socket
+            .send(ClientMessage::Text(
+                serde_json::to_string(&TerminalWebClientControl::Hello {
+                    protocol_version: TERMINAL_WEB_PROTOCOL_VERSION,
+                    session_id: 8,
+                    attachment_id: None,
+                    after_sequence: 0,
+                    size: TerminalSize::default(),
+                    cwd: Some(PathBuf::from("/tmp")),
+                    inherit_session_id: Some(7),
+                })
+                .expect("inherited hello")
+                .into(),
+            ))
+            .await
+            .expect("send inherited hello");
+        let inherited_input_sequence = loop {
+            let message = tokio::time::timeout(Duration::from_secs(5), inherited_socket.next())
+                .await
+                .expect("inherited ready timeout")
+                .expect("inherited ready message")
+                .expect("inherited ready frame");
+            if let ClientMessage::Text(json) = message
+                && let TerminalWebServerControl::Ready {
+                    next_input_sequence,
+                    ..
+                } = serde_json::from_str(&json).expect("inherited ready control")
+            {
+                break next_input_sequence;
+            }
+        };
+        inherited_socket
+            .send(ClientMessage::Binary(
+                encode_terminal_web_binary(&TerminalWebBinaryFrame::Input {
+                    sequence: inherited_input_sequence,
+                    bytes: b"printf '__HYPER_INHERITED_CWD__:%s\\n' \"$PWD\"\n".to_vec(),
+                })
+                .expect("inherited input frame")
+                .into(),
+            ))
+            .await
+            .expect("probe inherited cwd");
+        let inherited_expected =
+            format!("__HYPER_INHERITED_CWD__:{}", inherited_canonical.display());
+        let mut inherited_transcript = Vec::new();
+        while !String::from_utf8_lossy(&inherited_transcript).contains(&inherited_expected) {
+            let message = tokio::time::timeout(Duration::from_secs(5), inherited_socket.next())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "inherited output timeout; transcript={:?}",
+                        String::from_utf8_lossy(&inherited_transcript)
+                    )
+                })
+                .expect("inherited output message")
+                .expect("inherited output frame");
+            if let ClientMessage::Binary(bytes) = message
+                && let TerminalWebBinaryFrame::Output { bytes, .. }
+                | TerminalWebBinaryFrame::Snapshot { bytes, .. } =
+                    decode_terminal_web_binary(&bytes).expect("inherited output")
+            {
+                inherited_transcript.extend(bytes);
+            }
+        }
+
         assert_eq!(
             post_close(gateway.address(), "wrong-token", 7).await,
             StatusCode::UNAUTHORIZED.as_u16()
@@ -1443,6 +1501,11 @@ mod tests {
             post_close(gateway.address(), &token, 7).await,
             StatusCode::NO_CONTENT.as_u16()
         );
+        assert!(matches!(
+            daemon_probe.terminal_subscription(parent_terminal_id, 0),
+            Err(DaemonError::Terminal(hyper_term_core::TerminalError::NotFound(id)))
+                if id == parent_terminal_id
+        ));
         tokio::time::timeout(Duration::from_secs(5), async {
             while let Some(message) = socket.next().await {
                 match message {

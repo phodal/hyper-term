@@ -1,6 +1,10 @@
-export const TERMINAL_WEB_PROTOCOL_VERSION = 3;
+export const TERMINAL_WEB_PROTOCOL_VERSION = 4;
 export const TERMINAL_WEB_HEADER_BYTES = 36;
 export const MAX_TERMINAL_WEB_PAYLOAD_BYTES = 256 * 1024;
+// hyper-term-core deliberately bounds each PTY write to its 16 KiB reader
+// chunk. Output and snapshot frames may use the larger web payload ceiling,
+// but browser input must be split at this authority-owned write boundary.
+export const MAX_TERMINAL_INPUT_PAYLOAD_BYTES = 16 * 1024;
 
 const MAGIC = new Uint8Array([0x48, 0x54, 0x57, 0x53]); // HTWS
 
@@ -26,6 +30,7 @@ export type TerminalWebClientControl =
     after_sequence: number;
     size: TerminalSize;
     cwd: string | null;
+    inherit_session_id: number | null;
   }
   | { type: "resize"; generation: number; size: TerminalSize }
   | {
@@ -86,6 +91,30 @@ export function encodeTerminalInput(
   return encoded;
 }
 
+export function terminalInputChunks(payload: Uint8Array): Uint8Array[] {
+  const chunks: Uint8Array[] = [];
+  for (let offset = 0; offset < payload.byteLength;) {
+    const end = Math.min(
+      payload.byteLength,
+      offset + MAX_TERMINAL_INPUT_PAYLOAD_BYTES,
+    );
+    chunks.push(payload.subarray(offset, end));
+    offset = end;
+  }
+  return chunks;
+}
+
+/**
+ * Snapshot tails are byte bounded by Rust and can therefore start inside an
+ * ANSI escape or UTF-8 sequence. A newline is the first defensible parser
+ * boundary. Dropping the partial leading line prevents a stale control prefix
+ * from corrupting the reconstructed xterm screen.
+ */
+export function safeTerminalSnapshotTail(payload: Uint8Array): Uint8Array {
+  const newline = payload.indexOf(0x0a);
+  return newline < 0 ? new Uint8Array() : payload.subarray(newline + 1);
+}
+
 export function decodeTerminalBinary(
   encoded: ArrayBuffer,
 ): TerminalWebBinaryFrame {
@@ -112,7 +141,7 @@ export function decodeTerminalBinary(
   if (payloadLength !== encoded.byteLength - TERMINAL_WEB_HEADER_BYTES) {
     throw new Error("terminal WebSocket frame payload length does not match");
   }
-  const payload = bytes.slice(TERMINAL_WEB_HEADER_BYTES);
+  const payload = bytes.subarray(TERMINAL_WEB_HEADER_BYTES);
   const primary = view.getBigUint64(8);
   const secondary = view.getBigUint64(16);
   const totalBytes = view.getBigUint64(24);

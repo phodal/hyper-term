@@ -168,6 +168,7 @@ agent-browser --session "$verify_session" screenshot "$verify_artifact_dir/termi
 
 # Return to the default high-throughput path before measuring resize and burst
 # behavior. Diagnostics expose counters and timestamps only, never PTY content.
+agent-browser --session "$verify_session" focus '#terminal-screen-reader-toggle' >/dev/null
 agent-browser --session "$verify_session" press Enter >/dev/null
 verify_accessibility_off=$(agent-browser --session "$verify_session" eval \
   '!document.querySelector(".xterm-accessibility-tree") ? "OK" : "FAIL"')
@@ -188,7 +189,7 @@ agent-browser --session "$verify_session" keyboard type \
   "yes '0123456789abcdef0123456789abcdef' | head -c 8388608; printf '\\n__HYPER_TERM_BURST_DONE__\\n'" >/dev/null
 agent-browser --session "$verify_session" press Enter >/dev/null
 verify_burst=$(agent-browser --session "$verify_session" eval \
-  'new Promise((resolve,reject)=>{const started=performance.now();const poll=setInterval(()=>{const current=window.__hyperTermDiagnostics();const bytes=current.outputBytes-window.__hyperTermBurstBaseline.outputBytes;const frames=current.outputFrames-window.__hyperTermBurstBaseline.outputFrames;const renders=current.renderEvents-window.__hyperTermBurstBaseline.renderEvents;const idle=performance.now()-current.lastOutputAt;const durationMs=current.lastOutputAt-window.__hyperTermBurstStartedAt;if(bytes>=8388608&&frames>1&&renders>0&&idle>=200){clearInterval(poll);durationMs<=10000?resolve(JSON.stringify({ok:true,bytes,frames,renders,durationMs})):reject(new Error(JSON.stringify({reason:"burst budget exceeded",bytes,frames,renders,durationMs})));}else if(performance.now()-started>15000){clearInterval(poll);reject(new Error(JSON.stringify({reason:"burst timed out",bytes,frames,renders,idle,current})));}},50)})')
+  'new Promise((resolve,reject)=>{const started=performance.now();const poll=setInterval(()=>{const current=window.__hyperTermDiagnostics();const bytes=current.parsedOutputBytes-window.__hyperTermBurstBaseline.parsedOutputBytes;const frames=current.parsedOutputFrames-window.__hyperTermBurstBaseline.parsedOutputFrames;const renders=current.renderEvents-window.__hyperTermBurstBaseline.renderEvents;const idle=performance.now()-current.lastParsedAt;const durationMs=current.lastParsedAt-window.__hyperTermBurstStartedAt;if(bytes>=8388608&&frames>1&&renders>0&&current.queuedOutputBytes===0&&idle>=200){clearInterval(poll);durationMs<=10000&&current.maxQueuedOutputBytes<=524288?resolve(JSON.stringify({ok:true,bytes,frames,renders,durationMs,maxQueuedBytes:current.maxQueuedOutputBytes,backpressureEvents:current.outputBackpressureEvents})):reject(new Error(JSON.stringify({reason:"burst budget exceeded",bytes,frames,renders,durationMs,current})));}else if(performance.now()-started>15000){clearInterval(poll);reject(new Error(JSON.stringify({reason:"burst timed out",bytes,frames,renders,idle,current})));}},50)})')
 grep -q '\\"ok\\":true' <<<"$verify_burst"
 agent-browser --session "$verify_session" screenshot "$verify_artifact_dir/terminal-burst.png" >/dev/null
 

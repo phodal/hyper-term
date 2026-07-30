@@ -134,12 +134,40 @@ impl TerminalSessionHandle {
         self.inner.process_id
     }
 
+    /// Resolves the working directory of the process that currently owns the
+    /// foreground PTY process group. This remains authority-side: renderers
+    /// may request inheritance, but they cannot supply the resolved path.
+    pub fn current_working_directory(&self) -> Result<Option<PathBuf>, TerminalError> {
+        #[cfg(unix)]
+        {
+            let foreground_process =
+                lock(&self.inner.master)?
+                    .process_group_leader()
+                    .or_else(|| {
+                        self.inner
+                            .process_id
+                            .and_then(|pid| libc::pid_t::try_from(pid).ok())
+                    });
+            Ok(foreground_process.and_then(process_working_directory))
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(None)
+        }
+    }
+
     pub fn subscribe(&self, after_sequence: u64) -> TerminalSubscription {
         self.inner.replay.subscribe(after_sequence)
     }
 
     pub fn snapshot(&self) -> TerminalSnapshot {
         self.inner.replay.snapshot()
+    }
+
+    /// Reports whether the PTY has exited without cloning the retained
+    /// transcript tail into a full terminal snapshot.
+    pub fn has_exited(&self) -> bool {
+        self.inner.replay.has_exited()
     }
 
     pub fn write_input(&self, input_sequence: u64, bytes: &[u8]) -> Result<(), TerminalError> {
@@ -175,7 +203,7 @@ impl TerminalSessionHandle {
     }
 
     pub fn close(&self) -> Result<(), TerminalError> {
-        if self.snapshot().exit.is_some() {
+        if self.has_exited() {
             return Ok(());
         }
         lock(&self.inner.killer)?.kill()?;
@@ -186,7 +214,7 @@ impl TerminalSessionHandle {
     /// group without terminating the owning shell/session. This is distinct
     /// from `close`, which kills the task-owned child.
     pub fn interrupt(&self) -> Result<(), TerminalError> {
-        if self.snapshot().exit.is_some() {
+        if self.has_exited() {
             return Ok(());
         }
         let mut writer = lock(&self.inner.writer)?;
@@ -194,6 +222,45 @@ impl TerminalSessionHandle {
         writer.flush()?;
         Ok(())
     }
+}
+
+#[cfg(target_os = "macos")]
+fn process_working_directory(process_id: libc::pid_t) -> Option<PathBuf> {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut info = unsafe { std::mem::zeroed::<libc::proc_vnodepathinfo>() };
+    let expected = std::mem::size_of::<libc::proc_vnodepathinfo>();
+    let actual = unsafe {
+        libc::proc_pidinfo(
+            process_id,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            (&raw mut info).cast(),
+            i32::try_from(expected).ok()?,
+        )
+    };
+    if actual < i32::try_from(expected).ok()? {
+        return None;
+    }
+    let bytes = unsafe { CStr::from_ptr(info.pvi_cdir.vip_path.as_ptr().cast::<libc::c_char>()) }
+        .to_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(std::ffi::OsStr::from_bytes(bytes));
+    (path.is_absolute() && path.is_dir()).then_some(path)
+}
+
+#[cfg(target_os = "linux")]
+fn process_working_directory(process_id: libc::pid_t) -> Option<PathBuf> {
+    let path = std::fs::read_link(format!("/proc/{process_id}/cwd")).ok()?;
+    (path.is_absolute() && path.is_dir()).then_some(path)
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn process_working_directory(_process_id: libc::pid_t) -> Option<PathBuf> {
+    None
 }
 
 struct TerminalSession {
@@ -420,6 +487,16 @@ impl TerminalSupervisor {
     pub fn close(&self, terminal_id: TerminalId) -> Result<(), TerminalError> {
         self.get(terminal_id)?.close()
     }
+
+    /// Releases supervisor ownership after the caller has ended every
+    /// reconnect path for this terminal. Existing handles and subscriptions
+    /// remain alive long enough to observe the final output and exit barrier.
+    pub fn forget(&self, terminal_id: TerminalId) -> Result<(), TerminalError> {
+        lock(&self.sessions)?
+            .remove(&terminal_id)
+            .map(|_| ())
+            .ok_or(TerminalError::NotFound(terminal_id))
+    }
 }
 
 fn apply_user_environment(
@@ -627,6 +704,14 @@ impl TerminalReplayBuffer {
     fn snapshot(&self) -> TerminalSnapshot {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         snapshot_from_state(self.terminal_id, &state)
+    }
+
+    fn has_exited(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .exit
+            .is_some()
     }
 }
 
@@ -876,6 +961,31 @@ mod tests {
     }
 
     #[test]
+    fn exit_state_query_does_not_require_a_terminal_snapshot() {
+        let terminal_id = TerminalId::new();
+        let replay = TerminalReplayBuffer::new(terminal_id, 1024, 512 * 1024);
+        replay.publish_output(&vec![b'x'; 512 * 1024]);
+
+        assert!(!replay.has_exited());
+
+        replay.publish_exit(TerminalExit {
+            exit_code: Some(0),
+            signal: None,
+        });
+
+        assert!(replay.has_exited());
+        assert_eq!(
+            replay
+                .state
+                .lock()
+                .expect("replay state")
+                .transcript_tail
+                .len(),
+            512 * 1024
+        );
+    }
+
+    #[test]
     fn dropping_a_client_subscription_does_not_kill_the_pty() {
         let supervisor = TerminalSupervisor::default();
         let session = supervisor
@@ -894,6 +1004,53 @@ mod tests {
         let snapshot = session.snapshot();
         assert!(snapshot.exit.is_some());
         assert!(String::from_utf8_lossy(&snapshot.tail).contains("survivor"));
+    }
+
+    #[test]
+    fn forgetting_a_session_releases_the_map_without_breaking_the_exit_barrier() {
+        let supervisor = TerminalSupervisor::default();
+        let session = supervisor
+            .spawn(
+                &shell("sleep 0.05; printf forgotten-session-tail"),
+                &TerminalSize::default(),
+                TerminalConfig::default(),
+            )
+            .expect("spawn PTY");
+        let terminal_id = session.id();
+        let subscription = session.subscribe(0);
+
+        supervisor.forget(terminal_id).expect("forget terminal");
+        assert!(matches!(
+            supervisor.get(terminal_id),
+            Err(TerminalError::NotFound(id)) if id == terminal_id
+        ));
+
+        let mut bytes = match subscription.replay {
+            TerminalReplay::Chunks(chunks) => chunks
+                .into_iter()
+                .flat_map(|chunk| chunk.bytes.iter().copied().collect::<Vec<_>>())
+                .collect::<Vec<_>>(),
+            TerminalReplay::SnapshotRequired(snapshot) => snapshot.tail,
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match subscription
+                .receiver
+                .recv_timeout(Duration::from_millis(50))
+            {
+                Ok(TerminalEvent::Output(chunk)) => bytes.extend_from_slice(&chunk.bytes),
+                Ok(TerminalEvent::Exited(exit)) => {
+                    assert_eq!(exit.exit_code, Some(0));
+                    break;
+                }
+                Ok(TerminalEvent::Fault(message)) => panic!("terminal fault: {message}"),
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                    assert!(Instant::now() < deadline, "terminal exit timed out");
+                }
+                Err(error) => panic!("subscription failed: {error}"),
+            }
+        }
+        assert!(String::from_utf8_lossy(&bytes).contains("forgotten-session-tail"));
     }
 
     #[test]
@@ -959,6 +1116,57 @@ mod tests {
             "unexpected zsh probe output: {:?}",
             String::from_utf8_lossy(&output)
         );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn current_working_directory_tracks_the_foreground_shell() {
+        let zsh = PathBuf::from("/bin/zsh");
+        if !zsh.exists() {
+            return;
+        }
+        let home = tempfile::tempdir().expect("temporary shell home");
+        let project = home.path().join("project");
+        std::fs::create_dir(&project).expect("project directory");
+        let config = UserShellConfig {
+            shell: Some(zsh),
+            cwd: Some(home.path().to_owned()),
+            environment: BTreeMap::from([
+                ("HOME".into(), home.path().display().to_string()),
+                ("ZDOTDIR".into(), home.path().display().to_string()),
+            ]),
+        };
+        let supervisor = TerminalSupervisor::default();
+        let session = supervisor
+            .spawn_user_shell(&config, &TerminalSize::default(), TerminalConfig::default())
+            .expect("spawn zsh");
+        session
+            .write_input(
+                1,
+                format!(
+                    "cd -- '{}'; print -r -- '__HYPER_CWD_READY__'\n",
+                    project.display()
+                )
+                .as_bytes(),
+            )
+            .expect("change shell directory");
+        wait_for_tail(&session, b"__HYPER_CWD_READY__", Duration::from_secs(5));
+
+        let expected = project.canonicalize().expect("canonical project directory");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if session
+                .current_working_directory()
+                .expect("query terminal cwd")
+                .as_deref()
+                == Some(expected.as_path())
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "terminal cwd was not updated");
+            thread::sleep(Duration::from_millis(10));
+        }
+        session.close().expect("close zsh");
     }
 
     #[cfg(unix)]

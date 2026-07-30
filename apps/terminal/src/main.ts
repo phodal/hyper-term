@@ -6,8 +6,9 @@ import "@xterm/xterm/css/xterm.css";
 import {
   decodeTerminalBinary,
   encodeTerminalInput,
-  MAX_TERMINAL_WEB_PAYLOAD_BYTES,
+  safeTerminalSnapshotTail,
   TERMINAL_WEB_PROTOCOL_VERSION,
+  terminalInputChunks,
   TerminalWebBinaryKind,
   type TerminalWebClientControl,
   type TerminalWebServerControl,
@@ -15,6 +16,9 @@ import {
 import {
   terminalAttachmentStorageKey,
   TerminalConnectionState,
+  terminalInheritedSessionId,
+  terminalInitialCwd,
+  TerminalPendingInputBuffer,
   terminalReconnectPresentation,
   terminalSessionId,
 } from "./connection-state.ts";
@@ -39,12 +43,16 @@ import {
   TerminalMetadataState,
 } from "./terminal-metadata.ts";
 import { terminalColorScheme, terminalTheme } from "./terminal-theme.ts";
+import { terminalLayoutCanFit } from "./terminal-layout.ts";
+import { TerminalOutputFlow } from "./terminal-output-flow.ts";
 import "./styles.css";
 
 const attachmentStorageKey = terminalAttachmentStorageKey(
   globalThis.location.href,
 );
 const sessionId = terminalSessionId(globalThis.location.href);
+const initialCwd = terminalInitialCwd(globalThis.location.href);
+const inheritedSessionId = terminalInheritedSessionId(globalThis.location.href);
 const terminalElement = requiredElement("#terminal");
 const screenReaderToggle = requiredElement<HTMLButtonElement>(
   "#terminal-screen-reader-toggle",
@@ -117,7 +125,10 @@ let reconnectAttempt = 0;
 let afterSequence = 0n;
 let attachmentId = readAttachmentId();
 let transientStatusTimer: number | null = null;
+let pendingInputStatusFrame: number | null = null;
 const connectionState = new TerminalConnectionState();
+const pendingInput = new TerminalPendingInputBuffer();
+const outputFlow = new TerminalOutputFlow();
 let hasReachedReady = false;
 const terminalMetadata = new TerminalMetadataState();
 
@@ -132,8 +143,8 @@ screenReaderToggle.addEventListener(
   () => inputFocus.claimAuxiliary(),
 );
 screenReaderToggle.addEventListener("click", toggleScreenReaderMode);
-terminalElement.addEventListener("pointerdown", () => {
-  if (searchForm.hidden) inputFocus.claimTerminal();
+terminalElement.addEventListener("pointerdown", restoreTerminalFocus, {
+  capture: true,
 });
 searchForm.addEventListener("submit", (event) => {
   event.preventDefault();
@@ -168,14 +179,21 @@ terminal.parser.registerOscHandler(7, (value) => {
   return true;
 });
 
+let resizeFrame: number | null = null;
+let lastReportedSize = "";
 const resizeObserver = new ResizeObserver(() => {
   diagnostics?.recordResize();
-  fitTerminal();
-  if (!connectionState.canSend(socket?.readyState === WebSocket.OPEN)) return;
-  sendControl({
-    type: "resize",
-    generation: connectionState.takeResizeGeneration(),
-    size: terminalSize(),
+  if (resizeFrame !== null) return;
+  resizeFrame = globalThis.requestAnimationFrame(() => {
+    resizeFrame = null;
+    if (
+      !terminalLayoutCanFit(
+        terminalElement.clientWidth,
+        terminalElement.clientHeight,
+      )
+    ) return;
+    fitTerminal();
+    sendResizeIfChanged();
   });
 });
 resizeObserver.observe(terminalElement);
@@ -188,6 +206,7 @@ document.addEventListener("visibilitychange", () => {
 connect();
 
 function connect(): void {
+  if (!connectionState.shouldReconnect()) return;
   if (sessionId === null) {
     setStatus("Invalid terminal session", true);
     return;
@@ -196,6 +215,17 @@ function connect(): void {
     socket?.readyState === WebSocket.OPEN ||
     socket?.readyState === WebSocket.CONNECTING
   ) return;
+  if (outputFlow.queuedBytes > 0) {
+    setStatus(
+      `Renderer catching up · ${outputFlow.queuedBytes} bytes queued`,
+      true,
+    );
+    reconnectTimer = globalThis.setTimeout(() => {
+      reconnectTimer = null;
+      connect();
+    }, 16);
+    return;
+  }
   if (reconnectTimer !== null) {
     globalThis.clearTimeout(reconnectTimer);
     reconnectTimer = null;
@@ -207,28 +237,36 @@ function connect(): void {
   const token = new URL(globalThis.location.href).searchParams.get("token");
   if (token) url.searchParams.set("token", token);
 
-  socket = new WebSocket(url);
-  socket.binaryType = "arraybuffer";
-  socket.addEventListener("open", () => {
+  const nextSocket = new WebSocket(url);
+  socket = nextSocket;
+  nextSocket.binaryType = "arraybuffer";
+  nextSocket.addEventListener("open", () => {
+    if (socket !== nextSocket) return;
     reconnectAttempt = 0;
+    fitTerminal();
+    const size = terminalSize();
+    lastReportedSize = terminalSizeFingerprint(size);
     sendControl({
       type: "hello",
       protocol_version: TERMINAL_WEB_PROTOCOL_VERSION,
       session_id: sessionId,
       attachment_id: attachmentId,
       after_sequence: safeNumber(afterSequence),
-      size: terminalSize(),
-      cwd: null,
+      size,
+      cwd: initialCwd,
+      inherit_session_id: inheritedSessionId,
     });
-    fitTerminal();
   });
-  socket.addEventListener("message", (event) => receive(event.data));
-  socket.addEventListener("close", () => {
+  nextSocket.addEventListener("message", (event) => {
+    if (socket === nextSocket) receive(event.data);
+  });
+  nextSocket.addEventListener("close", () => {
+    if (socket !== nextSocket) return;
     connectionState.disconnect();
     socket = null;
-    scheduleReconnect();
+    if (connectionState.shouldReconnect()) scheduleReconnect();
   });
-  socket.addEventListener("error", () => socket?.close());
+  nextSocket.addEventListener("error", () => nextSocket.close());
 }
 
 function receive(data: string | ArrayBuffer | Blob): void {
@@ -262,12 +300,19 @@ function receiveControl(message: TerminalWebServerControl): void {
         message.resize_generation,
       );
       hasReachedReady = true;
+      terminal.options.disableStdin = false;
       terminalMetadata.rebase(message.metadata_revision);
       publishMetadata(terminalMetadata.current());
       setStatus("Connected", false);
+      flushPendingInput();
+      sendResizeIfChanged();
       inputFocus.restore();
       break;
     case "exited":
+      connectionState.markExited();
+      pendingInput.clear();
+      cancelPendingInputStatus();
+      terminal.options.disableStdin = true;
       setStatus(
         message.signal
           ? `Shell exited (${message.signal})`
@@ -278,6 +323,10 @@ function receiveControl(message: TerminalWebServerControl): void {
     case "error":
       setStatus(message.message, true);
       if (message.code === "unauthorized" || message.code === "protocol") {
+        connectionState.markExited();
+        pendingInput.clear();
+        cancelPendingInputStatus();
+        terminal.options.disableStdin = true;
         socket?.close(1008, message.code);
       }
       break;
@@ -292,21 +341,62 @@ function receiveBinary(encoded: ArrayBuffer): void {
     }
     if (frame.kind === TerminalWebBinaryKind.Output) {
       if (frame.sequence <= afterSequence) return;
-      afterSequence = frame.sequence;
-      diagnostics?.recordOutput(
-        frame.bytes.byteLength,
-        frame.sequence,
-        performance.now(),
-      );
-      terminal.write(frame.bytes);
+      enqueueTerminalOutput(frame.bytes, frame.sequence, frame.sequence);
       return;
     }
     terminal.reset();
-    terminal.write(frame.bytes);
-    afterSequence = frame.nextSequence > 0n ? frame.nextSequence - 1n : 0n;
+    terminal.writeln(
+      "\x1b[0m[Earlier output omitted · safe transcript tail follows]",
+    );
+    const parsedSequence = frame.nextSequence > 0n
+      ? frame.nextSequence - 1n
+      : 0n;
+    enqueueTerminalOutput(
+      safeTerminalSnapshotTail(frame.bytes),
+      parsedSequence,
+      parsedSequence,
+    );
   } catch (error) {
     showProtocolError(error);
     socket?.close(1002, "invalid terminal frame");
+  }
+}
+
+function enqueueTerminalOutput(
+  bytes: Uint8Array,
+  diagnosticSequence: bigint,
+  parsedSequence: bigint,
+): void {
+  const wasBackpressured = outputFlow.backpressured;
+  if (!outputFlow.enqueue(bytes.byteLength)) {
+    if (!wasBackpressured) {
+      diagnostics?.recordOutputBackpressure();
+      setStatus("Renderer catching up · reconnecting for ordered replay", true);
+      socket?.close(4001, "terminal renderer backpressure");
+    }
+    return;
+  }
+  diagnostics?.recordOutput(
+    bytes.byteLength,
+    diagnosticSequence,
+    performance.now(),
+    outputFlow.queuedBytes,
+  );
+  try {
+    terminal.write(bytes, () => {
+      outputFlow.complete(bytes.byteLength);
+      afterSequence = parsedSequence;
+      diagnostics?.recordParsedOutput(
+        bytes.byteLength,
+        diagnosticSequence,
+        performance.now(),
+        outputFlow.queuedBytes,
+      );
+      if (outputFlow.queuedBytes === 0 && socket === null) connect();
+    });
+  } catch (error) {
+    outputFlow.complete(bytes.byteLength);
+    throw error;
   }
 }
 
@@ -329,20 +419,34 @@ function terminalDiagnostics(url: string): TerminalDiagnostics | null {
 }
 
 function sendInput(bytes: Uint8Array): void {
-  if (!connectionState.canSend(socket?.readyState === WebSocket.OPEN)) return;
-  for (let offset = 0; offset < bytes.byteLength;) {
-    const end = Math.min(
-      bytes.byteLength,
-      offset + MAX_TERMINAL_WEB_PAYLOAD_BYTES,
-    );
+  if (!connectionState.canAcceptInput()) return;
+  if (!connectionState.canSend(socket?.readyState === WebSocket.OPEN)) {
+    if (pendingInput.push(bytes)) {
+      schedulePendingInputStatus();
+    } else {
+      cancelPendingInputStatus();
+      setStatus("Input buffer full · wait for the terminal to reconnect", true);
+    }
+    return;
+  }
+  transmitInput(bytes);
+}
+
+function transmitInput(bytes: Uint8Array): void {
+  for (const chunk of terminalInputChunks(bytes)) {
     socket?.send(
       encodeTerminalInput(
         connectionState.takeInputSequence(),
-        bytes.slice(offset, end),
+        chunk,
       ),
     );
-    offset = end;
   }
+}
+
+function flushPendingInput(): void {
+  if (!connectionState.canSend(socket?.readyState === WebSocket.OPEN)) return;
+  cancelPendingInputStatus();
+  for (const bytes of pendingInput.takeAll()) transmitInput(bytes);
 }
 
 function sendControl(message: TerminalWebClientControl): void {
@@ -365,6 +469,25 @@ function terminalSize() {
     pixel_width: Math.min(65_535, Math.round(bounds.width)),
     pixel_height: Math.min(65_535, Math.round(bounds.height)),
   };
+}
+
+function sendResizeIfChanged(force = false): void {
+  if (!connectionState.canSend(socket?.readyState === WebSocket.OPEN)) return;
+  if (
+    !terminalLayoutCanFit(
+      terminalElement.clientWidth,
+      terminalElement.clientHeight,
+    )
+  ) return;
+  const size = terminalSize();
+  const fingerprint = terminalSizeFingerprint(size);
+  if (!force && fingerprint === lastReportedSize) return;
+  lastReportedSize = fingerprint;
+  sendControl({
+    type: "resize",
+    generation: connectionState.takeResizeGeneration(),
+    size,
+  });
 }
 
 function scheduleReconnect(): void {
@@ -448,13 +571,7 @@ function applyZoom(
   writeFontSize(fontSize);
   globalThis.requestAnimationFrame(() => {
     fitTerminal();
-    if (connectionState.canSend(socket?.readyState === WebSocket.OPEN)) {
-      sendControl({
-        type: "resize",
-        generation: connectionState.takeResizeGeneration(),
-        size: terminalSize(),
-      });
-    }
+    sendResizeIfChanged();
   });
   showTransientStatus(`Font ${fontSize} px`);
 }
@@ -467,6 +584,15 @@ function toggleScreenReaderMode(): void {
   showTransientStatus(
     `Screen reader mode ${enabled ? "enabled" : "disabled"}`,
   );
+  globalThis.requestAnimationFrame(() => inputFocus.claimTerminal());
+}
+
+function restoreTerminalFocus(): void {
+  if (!searchForm.hidden) return;
+  inputFocus.claimTerminal();
+  // WebKit can transfer first responder after dispatching the pointer event.
+  // Re-assert DOM focus on the next frame so the hidden xterm textarea wins.
+  globalThis.requestAnimationFrame(() => inputFocus.restore());
 }
 
 function updateScreenReaderToggle(enabled: boolean): void {
@@ -489,12 +615,42 @@ function showTransientStatus(message: string): void {
   }, 1_200);
 }
 
-function fitTerminal(): void {
+function fitTerminal(): boolean {
+  if (
+    !terminalLayoutCanFit(
+      terminalElement.clientWidth,
+      terminalElement.clientHeight,
+    )
+  ) return false;
   try {
     fit.fit();
+    return true;
   } catch {
     setStatus("Waiting for terminal layout…", true);
+    return false;
   }
+}
+
+function terminalSizeFingerprint(
+  size: ReturnType<typeof terminalSize>,
+): string {
+  return `${size.cols}:${size.rows}:${size.pixel_width}:${size.pixel_height}`;
+}
+
+function schedulePendingInputStatus(): void {
+  if (pendingInputStatusFrame !== null) return;
+  pendingInputStatusFrame = globalThis.requestAnimationFrame(() => {
+    pendingInputStatusFrame = null;
+    if (!connectionState.canSend(socket?.readyState === WebSocket.OPEN)) {
+      setStatus(`Input queued · ${pendingInput.byteLength} bytes`, true);
+    }
+  });
+}
+
+function cancelPendingInputStatus(): void {
+  if (pendingInputStatusFrame === null) return;
+  globalThis.cancelAnimationFrame(pendingInputStatusFrame);
+  pendingInputStatusFrame = null;
 }
 
 function showProtocolError(error: unknown): void {

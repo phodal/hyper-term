@@ -1883,6 +1883,28 @@ fn terminal_input_requires_the_active_client_lease() {
     let (_, next_generation) = state.acquire_input_lease(terminal_id, other).unwrap();
     assert_eq!(next_generation, 2);
     state.close_terminal(terminal_id).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let (replay_lease, replay_generation) = loop {
+        match state.acquire_input_lease(terminal_id, owner) {
+            Ok(lease) => break lease,
+            Err(DaemonError::InputLeaseHeld(id)) if id == terminal_id => {
+                assert!(
+                    Instant::now() < deadline,
+                    "terminal exit did not release its active input lease"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("reacquire retained terminal lease: {error}"),
+        }
+    };
+    assert_eq!(
+        replay_generation, 3,
+        "retained terminal replay must not reset its fencing generation"
+    );
+    state
+        .release_input_lease(terminal_id, replay_lease, owner)
+        .unwrap();
 }
 
 #[cfg(target_os = "macos")]

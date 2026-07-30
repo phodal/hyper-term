@@ -7,7 +7,7 @@ use crate::{TerminalAttachmentId, TerminalId, TerminalSize};
 
 const MAGIC: [u8; 4] = *b"HTWS";
 const HEADER_LEN: usize = 36;
-pub const TERMINAL_WEB_PROTOCOL_VERSION: u16 = 3;
+pub const TERMINAL_WEB_PROTOCOL_VERSION: u16 = 4;
 pub const MAX_TERMINAL_WEB_PAYLOAD_BYTES: usize = 256 * 1024;
 pub const MAX_TERMINAL_TITLE_BYTES: usize = 256;
 pub const MAX_TERMINAL_CWD_BYTES: usize = 512;
@@ -22,6 +22,11 @@ pub enum TerminalWebClientControl {
         after_sequence: u64,
         size: TerminalSize,
         cwd: Option<PathBuf>,
+        /// Requests that Rust resolve the foreground process directory of an
+        /// existing desktop Terminal. The renderer supplies only the desktop
+        /// session identity, never the inherited path.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inherit_session_id: Option<u16>,
     },
     Resize {
         generation: u64,
@@ -121,26 +126,54 @@ pub enum TerminalWebError {
 pub fn encode_terminal_web_binary(
     frame: &TerminalWebBinaryFrame,
 ) -> Result<Vec<u8>, TerminalWebError> {
-    let (kind, primary, secondary, total_bytes, bytes) = match frame {
+    match frame {
         TerminalWebBinaryFrame::Input { sequence, bytes } => {
-            (BinaryKind::Input, *sequence, 0, 0, bytes)
+            encode_terminal_web_frame(BinaryKind::Input, *sequence, 0, 0, bytes)
         }
         TerminalWebBinaryFrame::Output { sequence, bytes } => {
-            (BinaryKind::Output, *sequence, 0, 0, bytes)
+            encode_terminal_web_output(*sequence, bytes)
         }
         TerminalWebBinaryFrame::Snapshot {
             base_sequence,
             next_sequence,
             total_bytes,
             bytes,
-        } => (
-            BinaryKind::Snapshot,
-            *base_sequence,
-            *next_sequence,
-            *total_bytes,
-            bytes,
-        ),
-    };
+        } => encode_terminal_web_snapshot(*base_sequence, *next_sequence, *total_bytes, bytes),
+    }
+}
+
+/// Encodes an authority-owned PTY output slice directly into its WebSocket
+/// frame. Callers retaining output in `Arc<[u8]>` do not need an intermediate
+/// `Vec<u8>` allocation and copy.
+pub fn encode_terminal_web_output(
+    sequence: u64,
+    bytes: &[u8],
+) -> Result<Vec<u8>, TerminalWebError> {
+    encode_terminal_web_frame(BinaryKind::Output, sequence, 0, 0, bytes)
+}
+
+pub fn encode_terminal_web_snapshot(
+    base_sequence: u64,
+    next_sequence: u64,
+    total_bytes: u64,
+    bytes: &[u8],
+) -> Result<Vec<u8>, TerminalWebError> {
+    encode_terminal_web_frame(
+        BinaryKind::Snapshot,
+        base_sequence,
+        next_sequence,
+        total_bytes,
+        bytes,
+    )
+}
+
+fn encode_terminal_web_frame(
+    kind: BinaryKind,
+    primary: u64,
+    secondary: u64,
+    total_bytes: u64,
+    bytes: &[u8],
+) -> Result<Vec<u8>, TerminalWebError> {
     if bytes.len() > MAX_TERMINAL_WEB_PAYLOAD_BYTES {
         return Err(TerminalWebError::PayloadTooLarge {
             actual: bytes.len(),
@@ -279,7 +312,32 @@ mod tests {
 
         assert_eq!(
             hex,
-            "4854575300030100000000000000002a0000000000000000000000000000000000000003001bff"
+            "4854575300040100000000000000002a0000000000000000000000000000000000000003001bff"
+        );
+    }
+
+    #[test]
+    fn borrowed_output_and_snapshot_encoders_match_owned_frames() {
+        let output = b"\x1b[32mready\x1b[0m";
+        assert_eq!(
+            encode_terminal_web_output(17, output).expect("borrowed output"),
+            encode_terminal_web_binary(&TerminalWebBinaryFrame::Output {
+                sequence: 17,
+                bytes: output.to_vec(),
+            })
+            .expect("owned output"),
+        );
+
+        let tail = b"bounded transcript tail";
+        assert_eq!(
+            encode_terminal_web_snapshot(4, 99, 16_384, tail).expect("borrowed snapshot"),
+            encode_terminal_web_binary(&TerminalWebBinaryFrame::Snapshot {
+                base_sequence: 4,
+                next_sequence: 99,
+                total_bytes: 16_384,
+                bytes: tail.to_vec(),
+            })
+            .expect("owned snapshot"),
         );
     }
 
@@ -310,11 +368,13 @@ mod tests {
             after_sequence: 0,
             size: TerminalSize::default(),
             cwd: Some(PathBuf::from("/tmp/project")),
+            inherit_session_id: Some(3),
         };
         let value = serde_json::to_value(hello).expect("serialize");
 
         assert_eq!(value["type"], "hello");
         assert_eq!(value["session_id"], 7);
+        assert_eq!(value["inherit_session_id"], 3);
         assert!(value.get("program").is_none());
         assert!(value.get("args").is_none());
         assert!(value.get("env").is_none());
