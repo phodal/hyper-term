@@ -59,3 +59,10 @@ window, font, and hardware against Terminal, Ghostty, Warp, and selected Rust
 terminals. Track p50/p95 key-to-present, CPU/GPU time, RSS, long main-thread
 tasks, and dropped frames. Alternate-screen programs, hyperlinks, 100k/1M-line
 scrollback, and renderer crash recovery remain separate correctness gates.
+
+## 2026-07-29 parser-drain follow-up
+
+The follow-up gate bounds the xterm parser queue, advances replay progress only
+after parsing, and measures the 8 MiB workload through parser drain rather than
+WebSocket arrival. See
+[terminal-performance-2026-07-29.md](terminal-performance-2026-07-29.md).

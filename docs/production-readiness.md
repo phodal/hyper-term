@@ -301,6 +301,12 @@ eviction policy for exited sessions and no descendant accounting. A long-lived
 daemon accumulates terminal records and their replay buffers (4 MiB each by
 config default).
 
+The 2026-07-29 performance pass releases supervisor ownership when a desktop
+tab explicitly ends its reconnect contract, and covers final-output/exit-barrier
+delivery during that release. Natural process exit still retains replay for
+the existing late-subscribe and Unix reconnect contract, so it does not yet
+provide the bounded historical eviction policy required here.
+
 **Do:** define and implement eviction, and bound total resident replay memory
 across sessions.
 
