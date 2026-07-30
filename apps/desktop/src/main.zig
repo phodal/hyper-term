@@ -19,6 +19,7 @@ const agent_start_policy = @import("agent_start_policy.zig");
 const agent_wire = @import("agent_wire.zig");
 const desktop_model = @import("desktop_model.zig");
 const desktop_view = @import("desktop_view.zig");
+const terminal_views = @import("terminal_views.zig");
 const AgentAttentionResponseWire = agent_wire.AttentionResponse;
 const AgentBlockWire = agent_wire.Block;
 const AgentCapabilitiesResponseWire = agent_wire.CapabilitiesResponse;
@@ -40,11 +41,12 @@ pub const panic = std.debug.FullPanic(native_sdk.debug.capturePanic);
 const canvas = native_sdk.canvas;
 const geometry = native_sdk.geometry;
 
-pub const canvas_label = "hyper-term-canvas";
-pub const terminal_view_label = "hyper-term-terminal-view";
-pub const terminal_view_anchor = "Terminal viewport";
-pub const terminal_active_layer: i32 = 20;
-pub const terminal_hidden_layer: i32 = -1;
+pub const canvas_label = terminal_views.canvas_label;
+pub const terminal_session_view_label_prefix = terminal_views.session_view_label_prefix;
+pub const terminal_view_anchor = terminal_views.viewport_anchor;
+pub const terminal_active_layer = terminal_views.active_layer;
+pub const terminal_hidden_layer = terminal_views.hidden_layer;
+pub const terminal_parked_extent = terminal_views.parked_extent;
 
 /// Canvas-owned anchored surfaces cannot cross a sibling WebView on macOS.
 /// Lower the Terminal only while its provider picker is mounted so the menu
@@ -121,6 +123,8 @@ pub const agent_provider_refresh_effect_key: u64 = 0x4854_4e00;
 pub const agent_goal_effect_key_base = agent_effects.agent_goal_effect_key_base;
 pub const agent_restart_effect_key_base = agent_effects.agent_restart_effect_key_base;
 pub const deferred_webview_timer_id: u64 = 0x4854_5100;
+pub const terminal_focus_settle_timer_id: u64 = 0x4854_5101;
+pub const canvas_focus_settle_timer_id = terminal_views.focus_settle_timer_id;
 pub const agent_attention_effect_key = agent_effects.agent_attention_effect_key;
 pub const agent_attention_poll_timer_key = agent_effects.agent_attention_poll_timer_key;
 pub const agent_attention_ack_effect_key = agent_effects.agent_attention_ack_effect_key;
@@ -134,6 +138,7 @@ pub const terminal_metadata_poll_timer_key: u64 = 0x4854_5600;
 pub const provider_login_clipboard_effect_key: u64 = 0x4854_5700;
 pub const agent_diagnostic_clipboard_effect_key: u64 = 0x4854_5800;
 const deferred_webview_delay_ns: u64 = 1_000_000;
+const terminal_focus_settle_delay_ns: u64 = 1_000_000_000;
 pub const window_width: f32 = 1180;
 pub const window_height: f32 = 760;
 pub const window_min_width: f32 = 840;
@@ -636,6 +641,20 @@ fn applyAgentSessionRestarted(model: *Model, response: native_sdk.EffectResponse
 
 fn appendSession(model: *Model, mode: SessionMode) ?u8 {
     if (model.session_count >= max_sessions) return null;
+    const inherited_session_id = if (mode == .terminal and model.activeSession().mode == .terminal)
+        model.active_session_id
+    else
+        0;
+    var inherited_cwd_storage: [max_terminal_cwd_bytes]u8 = undefined;
+    var inherited_cwd_len: usize = 0;
+    if (mode == .terminal and model.activeSession().mode == .terminal) {
+        // OSC-derived display metadata remains an untrusted hint. The trusted
+        // renderer only forwards it after an explicit New Terminal action;
+        // Rust still requires an absolute, existing directory before spawn.
+        const cwd = model.activeSession().terminalCwd();
+        inherited_cwd_len = @min(cwd.len, inherited_cwd_storage.len);
+        @memcpy(inherited_cwd_storage[0..inherited_cwd_len], cwd[0..inherited_cwd_len]);
+    }
     saveActiveAgentComposer(model);
     const session_id = model.next_session_id;
     model.agent_composer_drafts[model.session_count] = .{};
@@ -645,7 +664,15 @@ fn appendSession(model: *Model, mode: SessionMode) ?u8 {
         .title = if (mode == .terminal) "zsh" else model.selected_agent_provider.label(),
         .icon = if (mode == .terminal) "terminal" else "circle-dot",
         .agent_provider = model.selected_agent_provider,
+        .terminal_inherit_session_id = inherited_session_id,
     };
+    if (inherited_cwd_len > 0) {
+        @memcpy(
+            model.session_slots[model.session_count].terminal_cwd_storage[0..inherited_cwd_len],
+            inherited_cwd_storage[0..inherited_cwd_len],
+        );
+        model.session_slots[model.session_count].terminal_cwd_len = inherited_cwd_len;
+    }
     model.agent_pending_prompts[model.session_count] = .{};
     model.session_count += 1;
     model.active_session_id = session_id;
@@ -1540,52 +1567,34 @@ fn refreshTerminalUrl(model: *Model) void {
         return;
     }
     // Agent and Capsule tabs are rendered by the Native canvas. Keep the
-    // already-mounted Terminal WebView on its last terminal namespace while
-    // it is hidden so changing surfaces does not navigate it, tear down its
-    // WebSocket, or expose a reconnect flash when the user returns.
+    // active Terminal URL projection unchanged while another surface is
+    // selected; each real session WebView is mounted and navigated exactly
+    // once by DeferredWebViewApp.
     if (!model.isTerminal()) return;
-    const formatted = std.fmt.bufPrint(
+    const formatted = terminalUrlForSession(
+        model,
+        model.active_session_id,
         model.terminal_url_storage[0..],
-        "{s}&tab={d}",
-        .{
-            model.terminal_base_url_storage[0..model.terminal_base_url_len],
-            model.active_session_id,
-        },
-    ) catch {
+    ) orelse {
         model.terminal_url_len = 0;
         return;
     };
     model.terminal_url_len = formatted.len;
 }
 
-pub fn terminalPanes(model: *const Model, out: []HyperTermApp.WebViewPane) usize {
-    if (!model.isTerminal() or !model.terminalReady() or out.len == 0) return 0;
-    out[0] = .{
-        .label = terminal_view_label,
-        .anchor = terminal_view_anchor,
-        .url = model.terminalUrl(),
-    };
-    return 1;
+pub fn terminalUrlForSession(model: *const Model, session_id: u8, storage: []u8) ?[]const u8 {
+    return terminal_views.urlForSession(model, session_id, storage);
+}
+
+pub fn terminalSessionViewLabel(session_id: u8, storage: []u8) ?[]const u8 {
+    return terminal_views.sessionViewLabel(session_id, storage);
 }
 
 pub fn desktopPanes(model: *const Model, out: []HyperTermApp.WebViewPane) usize {
     var count: usize = 0;
-    // An inactive Terminal remains mounted at its last full frame behind the
-    // opaque Native canvas. Omitting it here avoids shrinking a live WKWebView
-    // to 1x1, whose intermediate resize frames otherwise flash during tab
-    // switches. DeferredWebViewApp owns the corresponding layer projection.
-    if (model.terminal_webview_mounted and
-        model.isTerminal() and
-        model.terminalReady() and
-        count < out.len)
-    {
-        out[count] = .{
-            .label = terminal_view_label,
-            .anchor = terminal_view_anchor,
-            .url = model.terminalUrl(),
-        };
-        count += 1;
-    }
+    // Stable per-session Terminal WebViews are projected directly from the
+    // retained Canvas layout by DeferredWebViewApp. UiApp owns only GenUI
+    // panes here, so no synthetic Terminal WebView enters the AX tree.
     if (model.genui_webview_mounted and
         (model.isCapsule() or model.hasAgentEditor()) and
         count < out.len)
@@ -1680,7 +1689,9 @@ pub const DeferredWebViewApp = struct {
     acknowledged_attention: ?AgentAttention = null,
     focused_surface: FocusSurface = .none,
     focused_terminal_session_id: u8 = 0,
-    terminal_layer: ?i32 = null,
+    terminal_focus_settle_timer_armed: bool = false,
+    canvas_focus_settle: terminal_views.FocusSettleLease = .{},
+    terminal_view_controller: terminal_views.Controller = .{},
 
     pub fn init(app_state: *HyperTermApp) DeferredWebViewApp {
         return .{
@@ -1717,8 +1728,32 @@ pub const DeferredWebViewApp = struct {
         try self.inner.event(runtime, event_value);
 
         switch (event_value) {
+            .canvas_widget_pointer => |pointer| {
+                if (std.mem.eql(u8, pointer.view_label, canvas_label) and
+                    pointer.pointer.phase == .up)
+                {
+                    // A Native control can leave the selected surface unchanged
+                    // while AppKit steals its first responder.
+                    self.focused_surface = .none;
+                    try self.canvas_focus_settle.arm(runtime);
+                }
+            },
+            .canvas_widget_keyboard => |keyboard| {
+                if (std.mem.eql(u8, keyboard.view_label, canvas_label) and
+                    keyboard.keyboard.phase == .key_down and
+                    (std.mem.eql(u8, keyboard.keyboard.key, "enter") or std.mem.eql(u8, keyboard.keyboard.key, "space")))
+                {
+                    self.focused_surface = .none;
+                    try self.canvas_focus_settle.arm(runtime);
+                }
+            },
             .lifecycle => |lifecycle| switch (lifecycle) {
-                .activate => self.app_active = true,
+                .activate => {
+                    self.app_active = true;
+                    // AppKit may move first responder while the app is
+                    // inactive without producing a model transition.
+                    self.focused_surface = .none;
+                },
                 .deactivate => self.app_active = false,
                 else => {},
             },
@@ -1734,6 +1769,15 @@ pub const DeferredWebViewApp = struct {
                 if (timer.id == deferred_webview_timer_id) {
                     self.mount_timer_armed = false;
                     self.mounting_enabled = true;
+                } else if (timer.id == terminal_focus_settle_timer_id) {
+                    self.terminal_focus_settle_timer_armed = false;
+                    // A newly loaded WKWebView may become first responder
+                    // after the initial explicit focus projection. Reclaim
+                    // the selected surface once loading has settled instead
+                    // of refocusing every frame and breaking IME composition.
+                    self.focused_surface = .none;
+                } else if (self.canvas_focus_settle.consume(timer.id)) {
+                    self.focused_surface = .none;
                 }
             },
             else => {},
@@ -1742,8 +1786,22 @@ pub const DeferredWebViewApp = struct {
         self.projectAttention(runtime);
 
         if (!self.mounting_enabled or self.primary_window_id == 0) return;
-        try self.mountTerminal(runtime);
-        self.projectTerminalLayer(runtime);
+        const mounted_terminal_count = self.terminal_view_controller.mountedSessionCount();
+        try self.terminal_view_controller.reconcile(self.model, runtime, self.primary_window_id);
+        if (self.terminal_view_controller.mountedSessionCount() > mounted_terminal_count) {
+            if (self.terminal_focus_settle_timer_armed) {
+                runtime.cancelTimer(terminal_focus_settle_timer_id) catch {};
+            }
+            try runtime.startTimer(
+                terminal_focus_settle_timer_id,
+                terminal_focus_settle_delay_ns,
+                false,
+            );
+            self.terminal_focus_settle_timer_armed = true;
+        }
+        self.terminal_view_controller.project(self.model, runtime, self.primary_window_id);
+        if (self.focused_terminal_session_id != 0 and
+            !terminal_views.sessionExists(self.model, self.focused_terminal_session_id)) self.focused_surface = .none;
         if (self.model.isCapsule() or self.model.hasAgentEditor()) {
             try self.mountGenUi(runtime);
         } else {
@@ -1791,40 +1849,6 @@ pub const DeferredWebViewApp = struct {
         self.acknowledged_attention = next;
     }
 
-    fn mountTerminal(self: *DeferredWebViewApp, runtime: *native_sdk.Runtime) !void {
-        if (self.model.terminal_webview_mounted) return;
-        const url = if (self.model.terminalReady()) self.model.terminalUrl() else "zero://inline";
-        const layer = terminalLayerForModel(self.model);
-        _ = try runtime.createView(.{
-            .window_id = self.primary_window_id,
-            .label = terminal_view_label,
-            .kind = .webview,
-            .parent = canvas_label,
-            .frame = geometry.RectF.init(0, 0, 1, 1),
-            .layer = layer,
-            .url = url,
-        });
-        self.model.terminal_webview_mounted = true;
-        self.terminal_layer = layer;
-    }
-
-    /// Keeps the live Terminal WebView at its last layout frame and changes
-    /// only sibling ordering. The opaque GPU canvas covers the hidden layer,
-    /// while the active layer restores input and pixels without a WebKit
-    /// resize or navigation cycle.
-    fn projectTerminalLayer(self: *DeferredWebViewApp, runtime: *native_sdk.Runtime) void {
-        if (!self.model.terminal_webview_mounted) return;
-        const next = terminalLayerForModel(self.model);
-        if (self.terminal_layer != null and self.terminal_layer.? == next) return;
-        _ = runtime.updateView(self.primary_window_id, terminal_view_label, .{
-            .layer = next,
-        }) catch |err| {
-            std.log.warn("native Terminal layer could not change: {s}", .{@errorName(err)});
-            return;
-        };
-        self.terminal_layer = next;
-    }
-
     fn mountGenUi(self: *DeferredWebViewApp, runtime: *native_sdk.Runtime) !void {
         if (self.model.genui_webview_mounted) return;
         const url = if (self.model.genUiWorkbenchUrl().len > 0) self.model.genUiWorkbenchUrl() else "zero://inline";
@@ -1833,7 +1857,7 @@ pub const DeferredWebViewApp = struct {
             .label = genui_view_label,
             .kind = .webview,
             .parent = canvas_label,
-            .frame = geometry.RectF.init(0, 0, 1, 1),
+            .frame = geometry.RectF.init(0, 0, 32, 32),
             .layer = 21,
             .url = url,
         });
@@ -1851,7 +1875,9 @@ pub const DeferredWebViewApp = struct {
     /// surface changes. DOM/widget-local focus remains owned by that surface,
     /// so ordinary rebuilds cannot steal an in-progress IME composition.
     fn projectInputFocus(self: *DeferredWebViewApp, runtime: *native_sdk.Runtime) void {
-        const next: FocusSurface = if (self.model.isTerminal())
+        const next: FocusSurface = if (self.model.isTerminal() and
+            !self.model.agent_provider_picker_open and
+            self.terminal_view_controller.frame_ready)
             .terminal
         else if (self.model.isCapsule() or self.model.hasAgentEditor())
             .genui
@@ -1861,10 +1887,14 @@ pub const DeferredWebViewApp = struct {
             self.focused_terminal_session_id != self.model.active_session_id;
         if (next == self.focused_surface and !terminal_session_changed) return;
 
+        var label_storage: [64]u8 = undefined;
         const label = switch (next) {
             .none => return,
             .canvas => canvas_label,
-            .terminal => terminal_view_label,
+            .terminal => terminalSessionViewLabel(
+                self.model.active_session_id,
+                &label_storage,
+            ) orelse return,
             .genui => genui_view_label,
         };
         runtime.focusView(self.primary_window_id, label) catch |err| {

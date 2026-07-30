@@ -185,7 +185,10 @@
 
 <column background="background">
   <row gap="7" padding="6" height="{titlebar_height}" cross="center" background="surface" window-drag="true" label="Session bar">
-    <spacer width="{chrome_leading}" />
+    <!-- Native SDK currently publishes empty spacer nodes as AX groups,
+         including their zero-height layout frame. rootView keeps these
+         layout-only insets hidden from accessibility publication. -->
+    <spacer width="{chrome_leading}" label="Window controls leading inset" />
     <row gap="7" cross="center" grow="1">
       <icon name="terminal" width="15" height="15" foreground="accent" />
       <text><span weight="medium">Hyper Term</span></text>
@@ -228,7 +231,7 @@
         </if>
       </stack>
     </row>
-    <spacer width="{chrome_trailing}" />
+    <spacer width="{chrome_trailing}" label="Window controls trailing inset" />
   </row>
   <separator />
 

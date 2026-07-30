@@ -1541,21 +1541,12 @@ test "terminal web pane accepts only the authenticated fixed loopback shape" {
     const url = "http://127.0.0.1:47437/?token=0123456789abcdef0123456789abcdef";
     var model = main.initialModelWithTerminalUrl(url);
     try testing.expect(model.terminalReady());
-    var panes: [1]main.HyperTermApp.WebViewPane = undefined;
-    try testing.expectEqual(@as(usize, 1), main.terminalPanes(&model, &panes));
-    try testing.expectEqualStrings(main.terminal_view_label, panes[0].label);
-    try testing.expectEqualStrings(main.terminal_view_anchor, panes[0].anchor.?);
-    try testing.expectEqualStrings(url ++ "&tab=1", panes[0].url);
-
     var desktop_panes: [2]main.HyperTermApp.WebViewPane = undefined;
     try testing.expectEqual(@as(usize, 0), main.desktopPanes(&model, &desktop_panes));
     model.terminal_webview_mounted = true;
-    try testing.expectEqual(@as(usize, 1), main.desktopPanes(&model, &desktop_panes));
-    try testing.expectEqualStrings(main.terminal_view_label, desktop_panes[0].label);
-    try testing.expectEqualStrings(url ++ "&tab=1", desktop_panes[0].url);
-
-    model = main.initialModel();
-    try testing.expectEqual(@as(usize, 0), main.terminalPanes(&model, &panes));
+    try testing.expectEqual(@as(usize, 0), main.desktopPanes(&model, &desktop_panes));
+    var storage: [2048]u8 = undefined;
+    try testing.expectEqualStrings(url ++ "&tab=1", main.terminalUrlForSession(&model, 1, &storage).?);
 }
 
 test "Rust-verified Bug Capsule opens as a dedicated read-only Native tab" {
@@ -1622,27 +1613,48 @@ test "Agent gateway accepts only an authenticated dynamic loopback shape" {
     ));
 }
 
-test "new terminal tabs switch reconnect namespaces without exceeding the bound" {
+test "new terminal tabs inherit cwd and keep independent view namespaces" {
     const url = "http://127.0.0.1:47437/?token=0123456789abcdef0123456789abcdef";
     var model = main.initialModelWithTerminalUrl(url);
     var fx = main.Effects.init(testing.allocator);
     defer fx.deinit();
     fx.executor = .fake;
 
+    const cwd = "/tmp/project one";
+    @memcpy(model.session_slots[0].terminal_cwd_storage[0..cwd.len], cwd);
+    model.session_slots[0].terminal_cwd_len = cwd.len;
+
     main.update(&model, .choose_terminal, &fx);
     try testing.expectEqual(@as(usize, 2), model.openSessions().len);
     try testing.expectEqual(@as(u8, 2), model.active_session_id);
-    try testing.expectEqualStrings(url ++ "&tab=2", model.terminalUrl());
+    try testing.expectEqual(@as(u8, 1), model.activeSession().terminal_inherit_session_id);
+    try testing.expectEqualStrings(
+        url ++ "&tab=2&inherit_session=1&cwd=%2Ftmp%2Fproject%20one",
+        model.terminalUrl(),
+    );
+    var first_label_storage: [64]u8 = undefined;
+    var second_label_storage: [64]u8 = undefined;
+    try testing.expectEqualStrings(
+        main.terminal_session_view_label_prefix ++ "1",
+        main.terminalSessionViewLabel(1, &first_label_storage).?,
+    );
+    try testing.expectEqualStrings(
+        main.terminal_session_view_label_prefix ++ "2",
+        main.terminalSessionViewLabel(2, &second_label_storage).?,
+    );
 
     main.update(&model, .{ .select_session = 1 }, &fx);
     try testing.expectEqual(@as(u8, 1), model.active_session_id);
-    try testing.expectEqualStrings(url ++ "&tab=1", model.terminalUrl());
+    try testing.expectEqualStrings(
+        url ++ "&tab=1&cwd=%2Ftmp%2Fproject%20one",
+        model.terminalUrl(),
+    );
 
     for (0..main.max_sessions + 2) |_| main.update(&model, .choose_terminal, &fx);
     try testing.expectEqual(main.max_sessions, model.openSessions().len);
 }
 
-test "Agent tab switches preserve the mounted Terminal WebView namespace" {
+test "Agent tab switches leave stable Terminal WebViews out of UiApp panes" {
     const terminal_url = "http://127.0.0.1:47437/?token=0123456789abcdef0123456789abcdef";
     const agent_url = "http://127.0.0.1:55321/?token=abcdef0123456789abcdef0123456789";
     var model = main.initialModelWithServices(terminal_url, agent_url);
@@ -1652,8 +1664,7 @@ test "Agent tab switches preserve the mounted Terminal WebView namespace" {
 
     model.terminal_webview_mounted = true;
     var panes: [2]main.HyperTermApp.WebViewPane = undefined;
-    try testing.expectEqual(@as(usize, 1), main.desktopPanes(&model, &panes));
-    try testing.expectEqualStrings(terminal_url ++ "&tab=1", panes[0].url);
+    try testing.expectEqual(@as(usize, 0), main.desktopPanes(&model, &panes));
 
     main.update(&model, .choose_agent, &fx);
     try testing.expectEqual(main.SessionMode.agent, model.activeSession().mode);
@@ -1663,9 +1674,7 @@ test "Agent tab switches preserve the mounted Terminal WebView namespace" {
     main.update(&model, .{ .select_session = 1 }, &fx);
     try testing.expectEqual(main.SessionMode.terminal, model.activeSession().mode);
     try testing.expectEqualStrings(terminal_url ++ "&tab=1", model.terminalUrl());
-    try testing.expectEqual(@as(usize, 1), main.desktopPanes(&model, &panes));
-    try testing.expectEqualStrings(main.terminal_view_anchor, panes[0].anchor.?);
-    try testing.expectEqualStrings(terminal_url ++ "&tab=1", panes[0].url);
+    try testing.expectEqual(@as(usize, 0), main.desktopPanes(&model, &panes));
 }
 
 test "Rust desktop workspace restores Terminal and Agent tabs with their active selection" {

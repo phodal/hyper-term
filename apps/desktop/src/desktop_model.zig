@@ -17,7 +17,9 @@ pub const max_sessions: usize = 8;
 pub const max_inline_session_tabs: usize = max_sessions;
 pub const default_surface_width: f32 = 1180;
 pub const max_session_tab_title_bytes: usize = 16;
-pub const terminal_url_capacity: usize = 256;
+// A trusted loopback URL may carry an explicitly inherited cwd. Percent
+// encoding can expand each bounded path byte to three URL bytes.
+pub const terminal_url_capacity: usize = 2 * 1024;
 pub const agent_url_capacity: usize = 256;
 pub const genui_url_capacity: usize = 512;
 pub const agent_split_default: f32 = 0.34;
@@ -419,6 +421,7 @@ pub const Session = struct {
     terminal_title_len: usize = 0,
     terminal_cwd_storage: [max_terminal_cwd_bytes]u8 = [_]u8{0} ** max_terminal_cwd_bytes,
     terminal_cwd_len: usize = 0,
+    terminal_inherit_session_id: u8 = 0,
 
     pub fn terminalTitle(session: *const Session) []const u8 {
         return session.terminal_title_storage[0..session.terminal_title_len];

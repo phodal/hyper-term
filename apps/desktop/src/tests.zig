@@ -58,6 +58,47 @@ fn widgetCount(widget: canvas.Widget) usize {
     return count;
 }
 
+fn expectPositiveSemanticGeometry(model: *const main.Model) !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tree = try buildTree(arena, model);
+    const node_capacity = widgetCount(tree.root);
+    const layout_nodes = try arena.alloc(canvas.WidgetLayoutNode, node_capacity);
+    const semantic_nodes = try arena.alloc(canvas.WidgetSemanticsNode, node_capacity);
+    const layout = try canvas.layoutWidgetTreeWithTokens(
+        tree.root,
+        geometry.RectF.init(0, 0, main.window_width, main.window_height),
+        main.hyperTermTokens(model),
+        layout_nodes,
+    );
+    const semantics = try layout.collectSemantics(semantic_nodes);
+    var invalid_count: usize = 0;
+    for (semantics) |node| {
+        if (node.bounds.width > 0 and node.bounds.height > 0) continue;
+        invalid_count += 1;
+        std.debug.print(
+            "zero-area semantic node: role={s} label=\"{s}\" bounds=({d},{d} {d}x{d})\n",
+            .{
+                @tagName(node.role),
+                node.label,
+                node.bounds.x,
+                node.bounds.y,
+                node.bounds.width,
+                node.bounds.height,
+            },
+        );
+    }
+    try testing.expectEqual(@as(usize, 0), invalid_count);
+}
+
+fn findViewByLabel(views: []const native_sdk.ViewInfo, label: []const u8) ?native_sdk.ViewInfo {
+    for (views) |view| {
+        if (std.mem.eql(u8, view.label, label)) return view;
+    }
+    return null;
+}
+
 fn pendingFetchIndexByKey(fx: *main.Effects, key: u64) ?usize {
     for (0..fx.pendingFetchCount()) |index| {
         if (fx.pendingFetchAt(index).?.key == key) return index;
@@ -85,6 +126,11 @@ test "default session is an ordinary terminal" {
     const tree = try buildTree(arena_state.allocator(), &model);
     try testing.expect(findByLabel(tree.root, main.terminal_view_anchor) != null);
     try testing.expect(!containsText(tree.root, "Native Block surface"));
+}
+
+test "desktop accessibility semantics never expose zero-area geometry" {
+    var model = main.initialModel();
+    try expectPositiveSemanticGeometry(&model);
 }
 
 test "desktop defers WebViews until native glass and mounts GenUI on demand" {
@@ -138,9 +184,59 @@ test "desktop defers WebViews until native glass and mounts GenUI on demand" {
     try harness.runtime.dispatchPlatformEvent(app, timer_event);
     try testing.expect(app_state.model.terminal_webview_mounted);
     try testing.expect(!app_state.model.genui_webview_mounted);
-    const terminal_views = harness.runtime.listViews(1, &views_buffer);
+    var terminal_views = harness.runtime.listViews(1, &views_buffer);
     try testing.expectEqual(@as(usize, 2), terminal_views.len);
-    try testing.expect(terminal_views[1].focused);
+    var first_terminal_label_storage: [64]u8 = undefined;
+    const first_terminal_label = main.terminalSessionViewLabel(1, &first_terminal_label_storage).?;
+    var first_terminal = findViewByLabel(terminal_views, first_terminal_label).?;
+    try testing.expectEqualStrings(terminal_url ++ "&tab=1", first_terminal.url);
+    try testing.expect(first_terminal.frame.width > 32);
+    try testing.expect(first_terminal.frame.height > 32);
+    try testing.expectEqual(main.terminal_active_layer, first_terminal.layer);
+    // The active WKWebView must be born in its retained Canvas rectangle.
+    // A bootstrap attachment followed by an immediate frame update is visible
+    // to the first real macOS AX query as invalid descendant geometry.
+    try testing.expectEqual(
+        @as(usize, 0),
+        deferred.terminal_view_controller.platformUpdateCount(),
+    );
+
+    try harness.runtime.dispatchPlatformEvent(app, .{ .gpu_surface_frame = .{
+        .window_id = 1,
+        .label = main.canvas_label,
+        .size = geometry.SizeF.init(main.window_width, main.window_height),
+        .scale_factor = 2,
+        .frame_index = 2,
+        .timestamp_ns = 3_000_000,
+        .nonblank = true,
+    } });
+    terminal_views = harness.runtime.listViews(1, &views_buffer);
+    first_terminal = findViewByLabel(terminal_views, first_terminal_label).?;
+    try testing.expect(first_terminal.focused);
+    try testing.expect(first_terminal.frame.width > 32);
+    try testing.expect(first_terminal.frame.height > 32);
+    try testing.expectEqual(main.terminal_active_layer, first_terminal.layer);
+    const stable_projection_updates = deferred.terminal_view_controller.platformUpdateCount();
+    for (0..120) |_| {
+        try app.event(&harness.runtime, .{ .lifecycle = .frame });
+    }
+    try testing.expectEqual(
+        stable_projection_updates,
+        deferred.terminal_view_controller.platformUpdateCount(),
+    );
+
+    // WebKit may nominate a document as first responder after navigation
+    // completes. The one-shot settle lease repairs that delayed focus steal
+    // without continuously refocusing the terminal during IME composition.
+    try harness.runtime.focusView(1, main.canvas_label);
+    const focus_settle_event = harness.null_platform.fireTimer(
+        main.terminal_focus_settle_timer_id,
+        1_003_000_000,
+    ).?;
+    try harness.runtime.dispatchPlatformEvent(app, focus_settle_event);
+    terminal_views = harness.runtime.listViews(1, &views_buffer);
+    try testing.expect(findViewByLabel(terminal_views, first_terminal_label).?.focused);
+    try testing.expect(!deferred.terminal_focus_settle_timer_armed);
 
     app_state.model.session_slots[0].mode = .capsule;
     @memcpy(app_state.model.genui_workbench_url_storage[0..capsule_url.len], capsule_url);
@@ -148,15 +244,13 @@ test "desktop defers WebViews until native glass and mounts GenUI on demand" {
     try app.event(&harness.runtime, .{ .lifecycle = .frame });
     try testing.expect(app_state.model.genui_webview_mounted);
     const mounted_views = harness.runtime.listViews(1, &views_buffer);
-    try testing.expectEqual(@as(usize, 3), mounted_views.len);
-    try testing.expectEqualStrings(main.terminal_view_label, mounted_views[1].label);
-    try testing.expectEqualStrings(main.genui_view_label, mounted_views[2].label);
-    try testing.expect(mounted_views[2].focused);
+    try testing.expectEqual(@as(usize, 2), mounted_views.len);
+    try testing.expect(findViewByLabel(mounted_views, main.genui_view_label).?.focused);
 
     app_state.model.session_slots[0].mode = .agent;
     try app.event(&harness.runtime, .{ .lifecycle = .frame });
     try testing.expect(!app_state.model.genui_webview_mounted);
-    try testing.expectEqual(@as(usize, 2), harness.runtime.listViews(1, &views_buffer).len);
+    try testing.expectEqual(@as(usize, 1), harness.runtime.listViews(1, &views_buffer).len);
     try testing.expect(harness.runtime.listViews(1, &views_buffer)[0].focused);
 }
 
@@ -195,8 +289,8 @@ test "desktop focus lease follows Terminal tabs and returns to Native Agent canv
     } });
     const timer_event = harness.null_platform.fireTimer(main.deferred_webview_timer_id, 2_000_000).?;
     try harness.runtime.dispatchPlatformEvent(app, timer_event);
-    // The mount invalidation produces the first GPU frame that snaps the
-    // deferred WebView from its bootstrap pixel to the Terminal viewport.
+    // The next GPU frame reprojects the deferred WebView from the retained
+    // Canvas layout onto the Terminal viewport.
     try harness.runtime.dispatchPlatformEvent(app, .{ .gpu_surface_frame = .{
         .window_id = 1,
         .label = main.canvas_label,
@@ -209,43 +303,124 @@ test "desktop focus lease follows Terminal tabs and returns to Native Agent canv
 
     var views_buffer: [4]native_sdk.ViewInfo = undefined;
     var views = harness.runtime.listViews(1, &views_buffer);
-    try testing.expect(views[1].focused);
-    try testing.expectEqualStrings(terminal_url ++ "&tab=1", views[1].url);
+    var first_label_storage: [64]u8 = undefined;
+    const first_label = main.terminalSessionViewLabel(1, &first_label_storage).?;
+    var first_terminal = findViewByLabel(views, first_label).?;
+    try testing.expect(first_terminal.focused);
+    try testing.expectEqualStrings(terminal_url ++ "&tab=1", first_terminal.url);
+    const first_terminal_view_id = first_terminal.id;
 
     main.update(&app_state.model, .choose_agent, &app_state.effects);
     try app.event(&harness.runtime, .{ .lifecycle = .frame });
     views = harness.runtime.listViews(1, &views_buffer);
     try testing.expect(views[0].focused);
-    try testing.expect(!views[1].focused);
-    try testing.expectEqualStrings(terminal_url ++ "&tab=1", views[1].url);
-    try testing.expect(views[1].frame.width > 1);
-    try testing.expect(views[1].frame.height > 1);
-    try testing.expectEqual(main.terminal_hidden_layer, views[1].layer);
+    first_terminal = findViewByLabel(views, first_label).?;
+    try testing.expect(!first_terminal.focused);
+    try testing.expectEqualStrings(terminal_url ++ "&tab=1", first_terminal.url);
+    try testing.expectEqual(main.terminal_parked_extent, first_terminal.frame.width);
+    try testing.expectEqual(main.terminal_parked_extent, first_terminal.frame.height);
+    try testing.expectEqual(main.terminal_hidden_layer, first_terminal.layer);
 
     main.update(&app_state.model, .{ .select_session = 1 }, &app_state.effects);
     try app.event(&harness.runtime, .{ .lifecycle = .frame });
     views = harness.runtime.listViews(1, &views_buffer);
-    try testing.expect(views[1].focused);
-    try testing.expectEqual(main.terminal_active_layer, views[1].layer);
+    first_terminal = findViewByLabel(views, first_label).?;
+    try testing.expect(first_terminal.focused);
+    try testing.expectEqual(main.terminal_active_layer, first_terminal.layer);
 
     main.update(&app_state.model, .toggle_agent_provider_picker, &app_state.effects);
     try app.event(&harness.runtime, .{ .lifecycle = .frame });
     views = harness.runtime.listViews(1, &views_buffer);
     try testing.expect(app_state.model.agent_provider_picker_open);
-    try testing.expectEqual(main.terminal_hidden_layer, views[1].layer);
+    const picker_hidden_terminal = findViewByLabel(views, first_label).?;
+    try testing.expectEqual(main.terminal_hidden_layer, picker_hidden_terminal.layer);
+    try testing.expectEqual(main.terminal_parked_extent, picker_hidden_terminal.frame.width);
+    try testing.expectEqual(main.terminal_parked_extent, picker_hidden_terminal.frame.height);
+    try testing.expect(views[0].focused);
 
     main.update(&app_state.model, .dismiss_agent_provider_picker, &app_state.effects);
     try app.event(&harness.runtime, .{ .lifecycle = .frame });
     views = harness.runtime.listViews(1, &views_buffer);
     try testing.expect(!app_state.model.agent_provider_picker_open);
-    try testing.expectEqual(main.terminal_active_layer, views[1].layer);
+    try testing.expectEqual(main.terminal_active_layer, findViewByLabel(views, first_label).?.layer);
 
     main.update(&app_state.model, .choose_terminal, &app_state.effects);
     const second_terminal_id = app_state.model.active_session_id;
     try app.event(&harness.runtime, .{ .lifecycle = .frame });
     try testing.expectEqual(second_terminal_id, deferred.focused_terminal_session_id);
     views = harness.runtime.listViews(1, &views_buffer);
-    try testing.expect(views[1].focused);
+    var second_label_storage: [64]u8 = undefined;
+    const second_label = main.terminalSessionViewLabel(second_terminal_id, &second_label_storage).?;
+    const second_terminal = findViewByLabel(views, second_label).?;
+    try testing.expect(second_terminal.focused);
+    try testing.expectEqual(main.terminal_active_layer, second_terminal.layer);
+    first_terminal = findViewByLabel(views, first_label).?;
+    try testing.expectEqual(first_terminal_view_id, first_terminal.id);
+    try testing.expectEqual(main.terminal_hidden_layer, first_terminal.layer);
+    try testing.expectEqual(main.terminal_parked_extent, first_terminal.frame.width);
+    try testing.expectEqual(main.terminal_parked_extent, first_terminal.frame.height);
+
+    // App activation reclaims the platform first responder even when the
+    // selected Terminal session itself did not change.
+    try harness.runtime.focusView(1, main.canvas_label);
+    try harness.runtime.dispatchPlatformEvent(app, .app_activated);
+    views = harness.runtime.listViews(1, &views_buffer);
+    try testing.expect(findViewByLabel(views, second_label).?.focused);
+
+    main.update(&app_state.model, .{ .select_session = 1 }, &app_state.effects);
+    // Pressing a Native close control first moves AppKit's first responder to
+    // the Canvas even though closing the inactive tab leaves session 1
+    // selected. Releasing that control must invalidate the cached focus lease
+    // so the surviving Terminal regains keyboard input immediately.
+    try harness.runtime.focusView(1, main.canvas_label);
+    main.update(&app_state.model, .{ .close_session = second_terminal_id }, &app_state.effects);
+    try app.event(&harness.runtime, .{ .canvas_widget_pointer = .{
+        .window_id = 1,
+        .view_label = main.canvas_label,
+        .pointer = .{
+            .phase = .up,
+            .point = geometry.PointF.init(0, 0),
+        },
+    } });
+    views = harness.runtime.listViews(1, &views_buffer);
+    try testing.expect(findViewByLabel(views, second_label) == null);
+    first_terminal = findViewByLabel(views, first_label).?;
+    try testing.expectEqual(first_terminal_view_id, first_terminal.id);
+    try testing.expect(first_terminal.focused);
+    try testing.expect(deferred.canvas_focus_settle.armed);
+
+    // AppKit applies its final first-responder decision after the Canvas
+    // pointer callback returns. The one-shot run-loop lease must repair that
+    // late platform focus steal without waiting for another model change.
+    try harness.runtime.focusView(1, main.canvas_label);
+    const canvas_focus_settle_event = harness.null_platform.fireTimer(
+        main.canvas_focus_settle_timer_id,
+        10_000_000,
+    ).?;
+    try harness.runtime.dispatchPlatformEvent(app, canvas_focus_settle_event);
+    views = harness.runtime.listViews(1, &views_buffer);
+    try testing.expect(findViewByLabel(views, first_label).?.focused);
+    try testing.expect(!deferred.canvas_focus_settle.armed);
+
+    // Accessibility presses and keyboard activation use the Canvas keyboard
+    // channel instead of pointer events; they require the same post-event
+    // focus repair after actuating a Native tab control.
+    try harness.runtime.focusView(1, main.canvas_label);
+    try app.event(&harness.runtime, .{ .canvas_widget_keyboard = .{
+        .window_id = 1,
+        .view_label = main.canvas_label,
+        .keyboard = .{ .phase = .key_down, .key = "enter" },
+    } });
+    try testing.expect(deferred.canvas_focus_settle.armed);
+    try harness.runtime.focusView(1, main.canvas_label);
+    const accessibility_focus_settle_event = harness.null_platform.fireTimer(
+        main.canvas_focus_settle_timer_id,
+        12_000_000,
+    ).?;
+    try harness.runtime.dispatchPlatformEvent(app, accessibility_focus_settle_event);
+    views = harness.runtime.listViews(1, &views_buffer);
+    try testing.expect(findViewByLabel(views, first_label).?.focused);
+    try testing.expect(!deferred.canvas_focus_settle.armed);
 }
 
 test "desktop attention is background-only semantic and deduplicated" {

@@ -1032,13 +1032,34 @@ pub fn DesktopView(
             return result;
         }
 
+        fn hideNodeByLabel(ui: *Ui, source: Ui.Node, label: []const u8) Ui.Node {
+            if (std.mem.eql(u8, source.widget.semantics.label, label)) {
+                var hidden = source;
+                hidden.widget.semantics.hidden = true;
+                return hidden;
+            }
+            if (source.nodes.len == 0) return source;
+            var result = source;
+            const children = ui.arena.alloc(Ui.Node, source.nodes.len) catch {
+                ui.failed = true;
+                return source;
+            };
+            for (source.nodes, children) |child, *output| {
+                output.* = hideNodeByLabel(ui, child, label);
+            }
+            result.nodes = children;
+            return result;
+        }
+
         /// Stable Zig composition seam for the product shell. Today the complete
         /// shell is one compiled Native markup document; builder-owned surfaces such
         /// as the windowed Agent transcript can replace individual branches here
         /// without moving the rest of the design system out of `.native` fragments.
         pub fn rootView(ui: *Ui, model: *const Model) Ui.Node {
             const shell = CompiledHyperTermView.build(ui, model);
-            const with_tabs = replaceNodeByLabel(ui, shell, "Open sessions", sessionTabs(ui, model));
+            const without_leading_inset = hideNodeByLabel(ui, shell, "Window controls leading inset");
+            const without_chrome_insets = hideNodeByLabel(ui, without_leading_inset, "Window controls trailing inset");
+            const with_tabs = replaceNodeByLabel(ui, without_chrome_insets, "Open sessions", sessionTabs(ui, model));
             if (model.isTerminal()) return with_tabs;
             return replaceNodeByLabel(ui, with_tabs, "Agent blocks", agentTimeline(ui, model));
         }
