@@ -20,6 +20,31 @@ export interface TerminalKeyDescriptor {
   shiftKey: boolean;
 }
 
+export type TerminalPreferenceChange =
+  | { kind: "font_size"; value: number }
+  | { kind: "screen_reader"; value: boolean };
+
+/**
+ * Converts a same-origin storage event into the preference it represents.
+ * Stable per-session WebViews remain alive while users switch tabs, so every
+ * existing renderer must observe preference changes made by its siblings.
+ */
+export function terminalPreferenceChange(
+  key: string | null,
+  value: string | null,
+): TerminalPreferenceChange | null {
+  if (key === TERMINAL_FONT_SIZE_STORAGE_KEY) {
+    return { kind: "font_size", value: parseTerminalFontSize(value) };
+  }
+  if (key === TERMINAL_SCREEN_READER_STORAGE_KEY) {
+    return {
+      kind: "screen_reader",
+      value: parseTerminalScreenReaderMode(value),
+    };
+  }
+  return null;
+}
+
 export function terminalShortcut(
   event: TerminalKeyDescriptor,
 ): TerminalShortcut | null {

@@ -28,6 +28,7 @@ import {
   parseTerminalScreenReaderMode,
   TERMINAL_FONT_SIZE_STORAGE_KEY,
   TERMINAL_SCREEN_READER_STORAGE_KEY,
+  terminalPreferenceChange,
   type TerminalShortcut,
   terminalShortcut,
 } from "./terminal-preferences.ts";
@@ -199,6 +200,9 @@ const resizeObserver = new ResizeObserver(() => {
 resizeObserver.observe(terminalElement);
 globalThis.addEventListener("focus", () => inputFocus.restore());
 globalThis.addEventListener("online", connect);
+globalThis.addEventListener("storage", (event) => {
+  applyTerminalPreferenceChange(event.key, event.newValue);
+});
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) inputFocus.restore();
 });
@@ -585,6 +589,26 @@ function toggleScreenReaderMode(): void {
     `Screen reader mode ${enabled ? "enabled" : "disabled"}`,
   );
   globalThis.requestAnimationFrame(() => inputFocus.claimTerminal());
+}
+
+function applyTerminalPreferenceChange(
+  key: string | null,
+  value: string | null,
+): void {
+  const change = terminalPreferenceChange(key, value);
+  if (change === null) return;
+  if (change.kind === "screen_reader") {
+    if ((terminal.options.screenReaderMode ?? false) === change.value) return;
+    terminal.options.screenReaderMode = change.value;
+    updateScreenReaderToggle(change.value);
+    return;
+  }
+  if ((terminal.options.fontSize ?? readFontSize()) === change.value) return;
+  terminal.options.fontSize = change.value;
+  globalThis.requestAnimationFrame(() => {
+    fitTerminal();
+    sendResizeIfChanged();
+  });
 }
 
 function restoreTerminalFocus(): void {

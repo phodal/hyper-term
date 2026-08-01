@@ -7,6 +7,7 @@ import {
   parseTerminalFontSize,
   parseTerminalScreenReaderMode,
   type TerminalKeyDescriptor,
+  terminalPreferenceChange,
   terminalShortcut,
 } from "./terminal-preferences.ts";
 
@@ -64,4 +65,31 @@ Deno.test("terminal screen reader preference is explicit and fail closed", () =>
   assertEquals(parseTerminalScreenReaderMode("disabled"), false);
   assertEquals(parseTerminalScreenReaderMode("true"), false);
   assertEquals(parseTerminalScreenReaderMode(null), false);
+});
+
+Deno.test("terminal preference changes synchronize existing renderers", () => {
+  assertEquals(
+    terminalPreferenceChange("hyper-term.terminal-font-size.v1", "17"),
+    { kind: "font_size", value: 17 },
+  );
+  assertEquals(
+    terminalPreferenceChange("hyper-term.terminal-font-size.v1", null),
+    { kind: "font_size", value: DEFAULT_TERMINAL_FONT_SIZE },
+  );
+  assertEquals(
+    terminalPreferenceChange(
+      "hyper-term.terminal-screen-reader.v1",
+      "enabled",
+    ),
+    { kind: "screen_reader", value: true },
+  );
+  assertEquals(
+    terminalPreferenceChange(
+      "hyper-term.terminal-screen-reader.v1",
+      "unexpected",
+    ),
+    { kind: "screen_reader", value: false },
+  );
+  assertEquals(terminalPreferenceChange("other.preference", "17"), null);
+  assertEquals(terminalPreferenceChange(null, null), null);
 });
