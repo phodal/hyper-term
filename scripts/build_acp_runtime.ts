@@ -26,69 +26,76 @@ const adapters = [
   },
 ] as const;
 
-await Deno.remove(output, { recursive: true }).catch((error) => {
-  if (!(error instanceof Deno.errors.NotFound)) throw error;
-});
-await Deno.mkdir(outputModules, { recursive: true });
-await copyProductionTree(source, outputModules);
-for (const provenance of ["deno.lock", "package.json"]) {
-  await Deno.copyFile(join(sourceRoot, provenance), join(output, provenance));
-}
-
-const files: Array<{ path: string; bytes: number; sha256: string }> = [];
-for await (const path of regularFiles(output)) {
-  const bytes = await Deno.readFile(path);
-  files.push({
-    path: relative(output, path).split(SEPARATOR).join("/"),
-    bytes: bytes.byteLength,
-    sha256: toHex(await crypto.subtle.digest("SHA-256", bytes)),
+async function main(): Promise<void> {
+  await Deno.remove(output, { recursive: true }).catch((error) => {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
   });
-}
-files.sort((left, right) => left.path.localeCompare(right.path));
-const runtimeBytes = files.reduce((total, file) => total + file.bytes, 0);
-if (files.length > maxRuntimeFiles || runtimeBytes > maxRuntimeBytes) {
-  throw new Error(
-    `ACP runtime exceeds its release budget: ${files.length} files, ${runtimeBytes} bytes`,
-  );
-}
-
-const resolvedAdapters = [];
-for (const adapter of adapters) {
-  const file = files.find((candidate) => candidate.path === adapter.entrypoint);
-  if (!file) {
-    throw new Error(`ACP entrypoint is missing: ${adapter.entrypoint}`);
+  await Deno.mkdir(outputModules, { recursive: true });
+  await copyProductionTree(source, outputModules);
+  for (const provenance of ["deno.lock", "package.json"]) {
+    await Deno.copyFile(join(sourceRoot, provenance), join(output, provenance));
   }
-  const packageMetadata = JSON.parse(
-    await Deno.readTextFile(
-      join(outputModules, ...adapter.package.split("/"), "package.json"),
-    ),
-  );
-  if (packageMetadata.version !== adapter.version) {
+
+  const files: Array<{ path: string; bytes: number; sha256: string }> = [];
+  for await (const path of regularFiles(output)) {
+    const bytes = await Deno.readFile(path);
+    files.push({
+      path: relative(output, path).split(SEPARATOR).join("/"),
+      bytes: bytes.byteLength,
+      sha256: toHex(await crypto.subtle.digest("SHA-256", bytes)),
+    });
+  }
+  files.sort((left, right) => left.path.localeCompare(right.path));
+  const runtimeBytes = files.reduce((total, file) => total + file.bytes, 0);
+  if (files.length > maxRuntimeFiles || runtimeBytes > maxRuntimeBytes) {
     throw new Error(
-      `${adapter.package} resolved ${packageMetadata.version}, expected ${adapter.version}`,
+      `ACP runtime exceeds its release budget: ${files.length} files, ${runtimeBytes} bytes`,
     );
   }
-  resolvedAdapters.push({
-    ...adapter,
-    entrypoint_sha256: file.sha256,
-  });
-}
 
-await Deno.writeTextFile(
-  join(output, "manifest.json"),
-  `${
-    JSON.stringify(
-      {
-        schema_version: 1,
-        runtime: { name: "deno", version: Deno.version.deno },
-        adapters: resolvedAdapters,
-        files,
-      },
-      null,
-      2,
-    )
-  }\n`,
-);
+  const resolvedAdapters = [];
+  for (const adapter of adapters) {
+    const file = files.find((candidate) =>
+      candidate.path === adapter.entrypoint
+    );
+    if (!file) {
+      throw new Error(`ACP entrypoint is missing: ${adapter.entrypoint}`);
+    }
+    const packageMetadata = JSON.parse(
+      await Deno.readTextFile(
+        join(outputModules, ...adapter.package.split("/"), "package.json"),
+      ),
+    );
+    if (packageMetadata.version !== adapter.version) {
+      throw new Error(
+        `${adapter.package} resolved ${packageMetadata.version}, expected ${adapter.version}`,
+      );
+    }
+    resolvedAdapters.push({
+      ...adapter,
+      entrypoint_sha256: file.sha256,
+    });
+  }
+
+  await Deno.writeTextFile(
+    join(output, "manifest.json"),
+    `${
+      JSON.stringify(
+        {
+          schema_version: 1,
+          runtime: { name: "deno", version: Deno.version.deno },
+          adapters: resolvedAdapters,
+          files,
+        },
+        null,
+        2,
+      )
+    }\n`,
+  );
+  console.log(
+    `ACP runtime staged: ${files.length} files, ${runtimeBytes} bytes.`,
+  );
+}
 
 async function copyProductionTree(from: string, to: string): Promise<void> {
   for await (const entry of Deno.readDir(from)) {
@@ -113,6 +120,7 @@ async function copyProductionTree(from: string, to: string): Promise<void> {
       await Deno.mkdir(targetPath, { recursive: true });
       await copyProductionTree(sourcePath, targetPath);
     } else if (metadata.isFile) {
+      if (isDevelopmentOnlyFile(entry.name)) continue;
       await Deno.copyFile(sourcePath, targetPath);
     } else if (metadata.isSymlink) {
       const resolved = await Deno.realPath(sourcePath);
@@ -127,10 +135,34 @@ async function copyProductionTree(from: string, to: string): Promise<void> {
         await Deno.mkdir(targetPath, { recursive: true });
         await copyProductionTree(resolved, targetPath);
       } else {
+        if (isDevelopmentOnlyFile(entry.name)) continue;
         await Deno.copyFile(resolved, targetPath);
       }
     }
   }
+}
+
+// The packaged runtime only ever executes prebuilt adapter entrypoints, so
+// TypeScript declarations and package prose are shipped weight that Deno never
+// opens. License and notice files are a distribution obligation, not
+// documentation, and always ship. `verify_acp_runtime.ts` runs both adapters
+// offline against this tree, so an over-broad exclusion fails the release gate
+// rather than reaching a user.
+export function isDevelopmentOnlyFile(name: string): boolean {
+  const lowercase = name.toLowerCase();
+  if (
+    lowercase.endsWith(".d.ts") || lowercase.endsWith(".d.mts") ||
+    lowercase.endsWith(".d.cts")
+  ) {
+    return true;
+  }
+  return lowercase.endsWith(".md") && !isDistributionNotice(lowercase);
+}
+
+function isDistributionNotice(lowercaseName: string): boolean {
+  return ["license", "licence", "notice", "copying", "copyright"].some(
+    (marker) => lowercaseName.startsWith(marker),
+  );
 }
 
 function isBundledAgentBinary(name: string, parent: string): boolean {
@@ -155,3 +187,5 @@ function toHex(buffer: ArrayBuffer): string {
     .map((byte) => byte.toString(16).padStart(2, "0"))
     .join("");
 }
+
+if (import.meta.main) await main();
