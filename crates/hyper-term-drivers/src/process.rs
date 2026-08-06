@@ -1282,6 +1282,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "macOS hosted runners may deny libproc process-group accounting"
+    )]
     fn resident_memory_pressure_kills_only_the_driver_and_preserves_uncertainty() {
         assert!(
             process_group_resident_memory_bytes(unsafe { libc::getpgrp() } as u32)

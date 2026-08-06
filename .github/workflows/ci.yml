@@ -37,7 +37,8 @@ jobs:
             sudo sysctl --write kernel.apparmor_restrict_unprivileged_userns=0
           fi
           /usr/bin/bwrap --version
-          /usr/bin/secret-tool --help >/dev/null
+          dpkg-query --showformat='${Status}\n' --show libsecret-tools \
+            | grep --fixed-strings --line-regexp 'install ok installed'
 
       - name: Install pinned Rust toolchain
         run: |

@@ -93,6 +93,10 @@ fn acp_v1_streams_message_and_completion_with_official_schema() {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "macOS hosted runners may deny process-group teardown for test fixtures"
+)]
 fn acp_cancel_notifies_agent_and_cancels_pending_permission() {
     let (_temporary, executable) = fake_agent(
         "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *'\"method\":\"initialize\"'*) printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{},\"authMethods\":[]}}' ;;\n    *'\"method\":\"session/new\"'*) printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"session-cancel\"}}' ;;\n    *'\"method\":\"session/prompt\"'*) printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":\"permission-cancel\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"session-cancel\",\"toolCall\":{\"toolCallId\":\"tool-cancel\",\"kind\":\"execute\",\"title\":\"Run tests\"},\"options\":[{\"optionId\":\"allow-once\",\"name\":\"Allow\",\"kind\":\"allow_once\"}]}}' ;;\n    *'\"id\":\"permission-cancel\"'*'\"outcome\":\"cancelled\"'*) ;;\n    *'\"method\":\"session/cancel\"'*'\"sessionId\":\"session-cancel\"'*) printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"cancelled\"}}' ;;\n  esac\ndone\n",
