@@ -114,7 +114,9 @@ pub struct TerminalConfig {
 impl Default for TerminalConfig {
     fn default() -> Self {
         Self {
-            replay_bytes: 4 * 1024 * 1024,
+            // Keep enough bounded history to replay an 8 MiB browser burst
+            // after the renderer applies backpressure and reconnects.
+            replay_bytes: 16 * 1024 * 1024,
             transcript_tail_bytes: 512 * 1024,
         }
     }
