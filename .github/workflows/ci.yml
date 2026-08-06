@@ -55,7 +55,9 @@ jobs:
         env:
           HYPER_TERM_REQUIRE_BWRAP: "1"
         run: |
-          cargo test --locked --package hyper-term-sandbox
+          # Lima fixtures share git's process-global worktree bookkeeping;
+          # serialize this package so cancellation cleanup cannot race setup.
+          cargo test --locked --package hyper-term-sandbox -- --test-threads=1
           cargo test --locked --package hyper-term-drivers \
             process::tests::resident_memory_pressure_kills_only_the_driver_and_preserves_uncertainty
 
@@ -120,6 +122,10 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo test --workspace --locked
+
+      - name: Prepare Native build metadata for ADR checks
+        working-directory: apps/desktop
+        run: native check --strict
 
       - name: Build and verify Deno surfaces
         run: |
