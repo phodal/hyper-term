@@ -79,31 +79,38 @@ identical; a crash during compaction leaves the previous journal intact.
 
 **Owner ADR:** amend ADR 0006 (checkpoints) and resolve the ADR 0017 follow-up.
 
-### P0.2 The desktop control plane has no authentication
+**Measured, 2026-08-06.** A state root in daily development use since 2026-07-19
+held 83 MB. The journal was 410 KB across 923 events — real unbounded growth,
+but not yet the cost the user pays. 76 MB of it was four agent runtime roots
+under `agent-runtime/agents/`, one of them a 69 MB Codex home whose
+`plugins/` cache alone held four multi-megabyte template assets. The oldest had
+survived 18 days.
 
-`ConnectionAuthority::desktop()` (`crates/hyper-term-daemon/src/agent_capability.rs:139`)
-has no credential, no expiry, and no invalid-request budget.
-`crates/hyper-term-daemon/src/unix_server.rs:194` grants that same authority to
-every connection accepted on the desktop socket, including `OpenUserShell`,
-`AcquireInputLease`, and `DecidePermission` recorded as `Actor::User`. There is
-no peer-credential check anywhere in the workspace.
+`close_session` did remove a session root on the graceful path, so this was
+never visible in a normal quit — only a crash, a forced quit, or a rename of the
+session directory scheme left one behind, and nothing ever collected it.
+`agent_gateway/runtime_reclaim.rs` now reclaims `agents/` and `brokered-mcp/` at
+gateway startup, where the state-root lock guarantees no live session owns them.
+This is a separate leak from the journal and does not close P0.1: journal
+checkpointing and artifact-store retention remain unbuilt.
 
-The only control is filesystem permission: the state root is chmod 0700
-(`private_fs.rs:18`) and the socket is chmod 0600 after bind
-(`unix_server.rs:228`). ADR 0017 decision driver 7 states directly that
-filesystem permissions "are defense in depth. None substitutes for a
-server-side request allowlist." The Agent capability plane honours this; the
-desktop plane does not.
+### P0.2 The desktop control plane has no authentication (resolved)
 
-**Do:** implement ADR 0017 Phase 1 step 2. The supervisor passes a per-launch
-credential to the daemon over a private channel; `Actor::User` decisions require
-it; unauthenticated clients receive an upgrade-required response before any
-subscription or lease is registered. Add a peer-UID check as defense in depth.
-Close the bind-to-chmod window by binding inside an already-private directory.
+The desktop socket now authenticates. `spawn_unix_server` generates a
+`DesktopControlCredential` per launch (`unix_server.rs:100`) and the Hello
+handler rejects every connection that cannot present it
+(`unix_server.rs:801`), answering `upgrade_required` when no credential is
+offered and `authentication_failed` when the wrong one is. The check runs
+inside the Hello exchange, before any subscription or lease is registered.
+`peer_uid_matches_process` (`unix_server.rs:916`) adds the peer-UID check as
+defense in depth, using `LOCAL_PEERCRED` on macOS and `getpeereid` elsewhere,
+and fails closed on Unix platforms that offer neither.
 
-**Exit:** a same-user process that knows the socket path and speaks `HTRM` v13
-cannot open a shell, acquire an input lease, or decide a permission. Add this
-case to the hostile-provider suite.
+`desktop_control_rejects_missing_and_incorrect_credentials`
+(`crates/hyper-term-daemon/src/client.rs:297`) covers all three outcomes.
+
+**Decision:** ADR 0017 Phase 1 step 2 is implemented. Filesystem permissions
+remain defense in depth rather than the control.
 
 ### P0.3 Every capability is a command-line flag
 
