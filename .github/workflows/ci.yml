@@ -125,7 +125,10 @@ jobs:
 
       - name: Prepare Native build metadata for ADR checks
         working-directory: apps/desktop
-        run: native check --strict
+        run: |
+          # `native check` validates the project but does not materialize the
+          # generated Zig package metadata consumed by check:adr.
+          native build --release=fast -Dtrace=off
 
       - name: Build and verify Deno surfaces
         run: |
