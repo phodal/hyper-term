@@ -97,7 +97,9 @@ mod mcp_launch;
 mod permission;
 mod runtime_artifact;
 mod runtime_operations;
+mod runtime_reclaim;
 mod runtime_session;
+use runtime_reclaim::reclaim_orphaned_runtime_roots;
 use permission::decide_permission;
 mod artifact_quality;
 use artifact_quality::{
@@ -522,6 +524,22 @@ pub async fn spawn_agent_gateway(
             Ok(Arc::new(canonical))
         })
         .transpose()?;
+
+    // The daemon already holds the state-root lock, so every agent runtime root
+    // still on disk belongs to a session that no longer exists.
+    let reclaimed = reclaim_orphaned_runtime_roots(&config.state_directory);
+    if reclaimed.retained > 0 {
+        eprintln!(
+            "hyper-term-agent: {} orphaned runtime root(s) could not be reclaimed and will keep using disk",
+            reclaimed.retained,
+        );
+    }
+    if reclaimed.roots > 0 && agent_diagnostics_enabled() {
+        eprintln!(
+            "hyper-term-agent: reclaimed {} orphaned runtime root(s) holding {} byte(s)",
+            reclaimed.roots, reclaimed.bytes,
+        );
+    }
 
     let recovery = recover_workspace_transactions(&config.workspace, &config.state_directory)
         .map_err(|error| AgentGatewayError::WorkspaceRecovery(error.to_string()))?;

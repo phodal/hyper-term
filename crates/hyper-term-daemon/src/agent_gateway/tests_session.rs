@@ -1349,3 +1349,55 @@ done
         );
         gateway.shutdown().await.unwrap();
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn gateway_startup_reclaims_runtime_roots_left_by_a_crash() {
+        let temporary = tempfile::tempdir().unwrap();
+        let workspace = temporary.path().join("workspace");
+        let daemon_state = temporary.path().join("daemon-state");
+        let gateway_state = temporary.path().join("gateway-state");
+        std::fs::create_dir_all(&workspace).unwrap();
+        // A crash leaves the session root, its provider home, and the brokered
+        // MCP root behind; only the graceful close path removes them.
+        for relative in [
+            "agents/session-2/codex-home/plugins/cache.json",
+            "agents/session-8-1f0c1f6c/home/state.db",
+            "brokered-mcp/1f0c1f6c/runtime.json",
+            "workspace-transactions/tx-1/plan.json",
+        ] {
+            let path = gateway_state.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, [7; 64]).unwrap();
+        }
+        let fake_acp = temporary.path().join("fixture-acp-reclaim");
+        std::fs::write(&fake_acp, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_acp, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let gateway = spawn_agent_gateway(restart_history_gateway_config(
+            &workspace,
+            &gateway_state,
+            DaemonState::open(&daemon_state).unwrap(),
+            temporary.path(),
+            &fake_acp,
+        ))
+        .await
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read_dir(gateway_state.join("agents")).unwrap().count(),
+            0,
+            "crashed agent runtime roots survived gateway startup"
+        );
+        assert_eq!(
+            std::fs::read_dir(gateway_state.join("brokered-mcp"))
+                .unwrap()
+                .count(),
+            0,
+            "crashed brokered MCP roots survived gateway startup"
+        );
+        assert!(
+            gateway_state.join("workspace-transactions/tx-1/plan.json").is_file(),
+            "reclamation removed state owned by workspace transaction recovery"
+        );
+        gateway.shutdown().await.unwrap();
+    }
